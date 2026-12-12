@@ -1860,7 +1860,7 @@ menu_update() {
   echo -e "sing-box   当前版本: ${CYAN}${cur_ver}${RESET}"
   echo -e "turn2socks 当前版本: ${CYAN}${t2s_ver}${RESET}"
   echo -e "${GRAY}--------------------------------${RESET}"
-  echo -e "${WHITE}1. 安装 sing-box 稳定版 (${SB_STABLE_VER})${RESET}"
+  echo -e "${WHITE}1. 安装 sing-box 稳定版${RESET}"
   echo -e "${WHITE}2. 升级 sing-box 最新版${RESET}"
   echo -e "${WHITE}3. 更新 turn2socks${RESET}"
   echo -e "${WHITE}0. 取消${RESET}"
