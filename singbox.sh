@@ -498,6 +498,7 @@ download_komari() {
 }
 
 download_turn2socks() {
+  local _force="${1:-}"
   detect_arch
   if ! _ensure_bin_dir_safe "$BIN_DIR" || [ ! -w "$BIN_DIR" ]; then
     BIN_DIR="$HOME_DIR/sb-bin"
@@ -505,10 +506,11 @@ download_turn2socks() {
     mkdir -p "$BIN_DIR"
     chmod 700 "$BIN_DIR" 2>/dev/null || true
   fi
-  if [ -x "$TURN2SOCKS_BIN" ] && "$TURN2SOCKS_BIN" -v >/dev/null 2>&1; then
+  if [ "$_force" != "force" ] && [ -x "$TURN2SOCKS_BIN" ] && "$TURN2SOCKS_BIN" -v >/dev/null 2>&1; then
     return 0
   fi
-  [ -x "$TURN2SOCKS_BIN" ] && rm -f "$TURN2SOCKS_BIN"
+  local _tmp_bin="${TURN2SOCKS_BIN}.new.$$"
+  rm -f "$_tmp_bin"
   # 优先尝试从本地源码构建（若存在源码且系统装有 go）
   local _src_dir=""
   if [ -d "$APP_DIR/turn2socks" ]; then
@@ -518,25 +520,27 @@ download_turn2socks() {
   fi
   if [ -n "$_src_dir" ] && command -v go >/dev/null 2>&1; then
     log "检测到本地 Go 环境，正在编译 turn2socks..."
-    if (cd "$_src_dir" && CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath -o "$TURN2SOCKS_BIN" .) >/dev/null 2>&1; then
-      chmod +x "$TURN2SOCKS_BIN" 2>/dev/null || true
-      if [ -x "$TURN2SOCKS_BIN" ] && "$TURN2SOCKS_BIN" -v >/dev/null 2>&1; then
-        log "turn2socks 本地编译成功"
+    if (cd "$_src_dir" && CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath -o "$_tmp_bin" .) >/dev/null 2>&1; then
+      chmod +x "$_tmp_bin" 2>/dev/null || true
+      if [ -x "$_tmp_bin" ] && "$_tmp_bin" -v >/dev/null 2>&1; then
+        mv -f "$_tmp_bin" "$TURN2SOCKS_BIN"
+        log "turn2socks 本地编译成功: $("$TURN2SOCKS_BIN" -v 2>/dev/null | head -1)"
         return 0
       fi
-      rm -f "$TURN2SOCKS_BIN"
+      rm -f "$_tmp_bin"
     fi
   fi
   local _t2s_arch="amd64"
   [ "$SB_ARCH" = "arm64" ] && _t2s_arch="arm64"
   log "正在检查/下载 turn2socks 二进制 (${_t2s_arch})..."
-  if dl "https://github.com/zaofengyue/singbox/releases/latest/download/turn2socks-linux-${_t2s_arch}" "$TURN2SOCKS_BIN"; then
-    chmod +x "$TURN2SOCKS_BIN" 2>/dev/null || true
-    if [ -x "$TURN2SOCKS_BIN" ] && "$TURN2SOCKS_BIN" -v >/dev/null 2>&1; then
-      log "turn2socks 下载完成"
+  if dl "https://github.com/zaofengyue/singbox/releases/latest/download/turn2socks-linux-${_t2s_arch}" "$_tmp_bin"; then
+    chmod +x "$_tmp_bin" 2>/dev/null || true
+    if [ -x "$_tmp_bin" ] && "$_tmp_bin" -v >/dev/null 2>&1; then
+      mv -f "$_tmp_bin" "$TURN2SOCKS_BIN"
+      log "turn2socks 下载完成: $("$TURN2SOCKS_BIN" -v 2>/dev/null | head -1)"
       return 0
     fi
-    rm -f "$TURN2SOCKS_BIN"
+    rm -f "$_tmp_bin"
   fi
   warn "turn2socks 下载或编译失败"
   return 1
@@ -1837,20 +1841,28 @@ config_komari() {
 
 menu_update() {
   clear
-  echo -e "${GREEN}======= 更新 sing-box =======${RESET}"
+  echo -e "${GREEN}======= 更新组件 =======${RESET}"
   if [ ! -x "$SB_BIN" ] && [ -x "$HOME_DIR/sb-bin/singbox/sing-box" ]; then
     BIN_DIR="$HOME_DIR/sb-bin"
     SB_DIR="$BIN_DIR/singbox"
     SB_BIN="$SB_DIR/sing-box"
+    TURN2SOCKS_BIN="$BIN_DIR/turn2socks"
   fi
-  local cur_raw
+  local cur_raw cur_ver="未安装"
   cur_raw="$("$SB_BIN" version 2>/dev/null | head -1 | awk '{print $3}')"
-  local cur_ver="未安装"
   [ -n "$cur_raw" ] && cur_ver="v${cur_raw#v}"
-  echo -e "当前版本: ${CYAN}${cur_ver}${RESET}"
+  local t2s_ver="未安装"
+  if [ -x "$TURN2SOCKS_BIN" ]; then
+    local _t2s_raw
+    _t2s_raw="$("$TURN2SOCKS_BIN" -v 2>/dev/null | head -1 | awk '{print $2}')"
+    t2s_ver="${_t2s_raw:-已安装}"
+  fi
+  echo -e "sing-box   当前版本: ${CYAN}${cur_ver}${RESET}"
+  echo -e "turn2socks 当前版本: ${CYAN}${t2s_ver}${RESET}"
   echo -e "${GRAY}--------------------------------${RESET}"
-  echo -e "${WHITE}1. 安装 sing-box 稳定版(${SB_STABLE_VER})${RESET}"
-  echo -e "${WHITE}2. 检查并升级 sing-box 最新版本${RESET}"
+  echo -e "${WHITE}1. 安装 sing-box 稳定版 (${SB_STABLE_VER})${RESET}"
+  echo -e "${WHITE}2. 升级 sing-box 最新版${RESET}"
+  echo -e "${WHITE}3. 更新 turn2socks${RESET}"
   echo -e "${WHITE}0. 取消${RESET}"
   echo -e "${GRAY}--------------------------------${RESET}"
   local up_opt
@@ -1883,6 +1895,21 @@ menu_update() {
             echo -e "${RED}升级失败，请检查网络后重试${RESET}"
           fi
         fi
+      fi
+      ;;
+    3)
+      echo -e "${YELLOW}正在拉取最新 turn2socks...${RESET}"
+      if download_turn2socks force; then
+        local _out_type=""
+        [ -f "$OUTBOUND_FILE" ] && _out_type="$(grep '^TYPE=' "$OUTBOUND_FILE" 2>/dev/null | cut -d'=' -f2-)"
+        if [ "$_out_type" = "turn" ]; then
+          echo -e "${GREEN}turn2socks 更新成功，正在重启服务生效...${RESET}"
+          do_restart
+        else
+          echo -e "${GREEN}turn2socks 更新成功！${RESET}"
+        fi
+      else
+        echo -e "${RED}turn2socks 更新失败，请检查网络连接${RESET}"
       fi
       ;;
     *)
