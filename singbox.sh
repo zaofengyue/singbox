@@ -201,6 +201,7 @@ load_env_file() {
       *) continue ;;
     esac
     _key="${_line%%=*}"
+    [[ "$_key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
     _val="${_line#*=}"
     _val="${_val#\"}"
     _val="${_val%\"}"
@@ -939,18 +940,19 @@ do_install() {
   local IN_REALITY_PORT="${REALITY_PORT:-}"
   local IN_REALITY_DOMAIN="${REALITY_DOMAIN:-}"
   local IN_SS_PORT="${SS_PORT:-}"
-  local IN_SOCKS5_PORT="${SOCKS5_PORT:-}"
+  local IN_SOCKS5_PORT="${SOCKS5_PORT:-${S5_PORT:-}}"
   local IN_TROJAN_PORT="${TROJAN_PORT:-}"
   local IN_ANYTLS_PORT="${ANYTLS_PORT:-}"
-  local IN_KOMARI_DOMAIN="${KOMARI_DOMAIN:-${KOMARI_ENDPOINT:-}}"
-  local IN_KOMARI_TOKEN="${KOMARI_TOKEN:-}"
+  local IN_CF_PREFER_HOST="${CF_PREFER_HOST:-${CF_IP:-}}"
+  local IN_KOMARI_DOMAIN="${KOMARI_DOMAIN:-${KOMARI_ENDPOINT:-${AGENT_ENDPOINT:-}}}"
+  local IN_KOMARI_TOKEN="${KOMARI_TOKEN:-${AGENT_TOKEN:-}}"
 
   local HAS_ENV=false
   for v in "$IN_UUID" "$IN_PORT" "$IN_ARGO_PORT" "$IN_NAME" \
             "$IN_ARGO_DOMAIN" "$IN_ARGO_AUTH" "$IN_DISABLE_ARGO" \
             "$IN_HY2_PORT" "$IN_TUIC_PORT" "$IN_REALITY_PORT" \
             "$IN_REALITY_DOMAIN" "$IN_SS_PORT" "$IN_SOCKS5_PORT" \
-            "$IN_TROJAN_PORT" "$IN_ANYTLS_PORT" \
+            "$IN_TROJAN_PORT" "$IN_ANYTLS_PORT" "$IN_CF_PREFER_HOST" \
             "$IN_KOMARI_DOMAIN" "$IN_KOMARI_TOKEN"; do
     [ -n "$v" ] && HAS_ENV=true && break
   done
@@ -1064,6 +1066,7 @@ SS_PORT="${IN_SS_PORT}"
 SOCKS5_PORT="${IN_SOCKS5_PORT}"
 TROJAN_PORT="${IN_TROJAN_PORT}"
 ANYTLS_PORT="${IN_ANYTLS_PORT}"
+CF_PREFER_HOST="${IN_CF_PREFER_HOST}"
 KOMARI_DOMAIN="${IN_KOMARI_DOMAIN}"
 KOMARI_TOKEN="${IN_KOMARI_TOKEN}"
 WS_PATH="${WS_PATH:-/fengyue}"
@@ -2253,7 +2256,7 @@ ensure_acme() {
 
 _valid_cert_domain() {
   case "$1" in
-    ''|.|..|*/*|*..*|*[^a-zA-Z0-9._-]*) return 1 ;;
+    ''|.|..|-*|*/*|*..*|*[^a-zA-Z0-9._-]*) return 1 ;;
     *) return 0 ;;
   esac
 }
@@ -2280,35 +2283,43 @@ menu_domain_cert() {
         ensure_acme || { warn "acme.sh 初始化失败"; press_any_key; continue; }
         read -p "域名（需已解析到本机 IP，80 端口可用）: " domain
         domain="$(echo "$domain" | tr -d '[:space:]')"
-        if [ -n "$domain" ]; then
-          mkdir -p "$DOMAIN_CERT_DIR/$domain"
-          "$ACME_HOME/acme.sh" --home "$ACME_HOME" --register-account -m "admin@${domain}" --server letsencrypt >/dev/null 2>&1 || true
-          if "$ACME_HOME/acme.sh" --home "$ACME_HOME" --issue -d "$domain" --standalone --httpport 80 --server letsencrypt --force; then
-            "$ACME_HOME/acme.sh" --home "$ACME_HOME" --install-cert -d "$domain" \
-              --key-file "$DOMAIN_CERT_DIR/$domain/key.pem" \
-              --fullchain-file "$DOMAIN_CERT_DIR/$domain/cert.pem" \
-              --reloadcmd "pkill -f 'sing-box run' 2>/dev/null || true" >/dev/null 2>&1
-            chmod 600 "$DOMAIN_CERT_DIR/$domain/key.pem" 2>/dev/null || true
-            echo -e "${GREEN}证书申请成功！${RESET}"
-            echo -ne "${YELLOW}是否将此域名一键应用到全部直连协议（连接地址替换为域名并绑定证书）？[Y/n]: ${RESET}"
-            read -r _apply_all
-            case "$_apply_all" in
-              n|N) ;;
-              *) apply_domain_to_all_protos "$domain" ;;
-            esac
-          else
-            echo -e "${RED}申请失败，请确认域名解析及 80 端口未被占用${RESET}"
-            rm -rf "$DOMAIN_CERT_DIR/$domain"
-          fi
+        if ! _valid_cert_domain "$domain"; then
+          warn "域名格式不合法或为空，已取消操作"
           press_any_key
+          continue
         fi
+        mkdir -p "$DOMAIN_CERT_DIR/$domain"
+        "$ACME_HOME/acme.sh" --home "$ACME_HOME" --register-account -m "admin@${domain}" --server letsencrypt >/dev/null 2>&1 || true
+        if "$ACME_HOME/acme.sh" --home "$ACME_HOME" --issue -d "$domain" --standalone --httpport 80 --server letsencrypt --force; then
+          "$ACME_HOME/acme.sh" --home "$ACME_HOME" --install-cert -d "$domain" \
+            --key-file "$DOMAIN_CERT_DIR/$domain/key.pem" \
+            --fullchain-file "$DOMAIN_CERT_DIR/$domain/cert.pem" \
+            --reloadcmd "pkill -f 'sing-box run' 2>/dev/null || true" >/dev/null 2>&1
+          chmod 600 "$DOMAIN_CERT_DIR/$domain/key.pem" 2>/dev/null || true
+          echo -e "${GREEN}证书申请成功！${RESET}"
+          echo -ne "${YELLOW}是否将此域名一键应用到全部直连协议（连接地址替换为域名并绑定证书）？[Y/n]: ${RESET}"
+          read -r _apply_all
+          case "$_apply_all" in
+            n|N) ;;
+            *) apply_domain_to_all_protos "$domain" ;;
+          esac
+        else
+          echo -e "${RED}申请失败，请确认域名解析及 80 端口未被占用${RESET}"
+          rm -rf "$DOMAIN_CERT_DIR/$domain"
+        fi
+        press_any_key
         ;;
       2)
         read -p "域名标识: " domain
         domain="$(echo "$domain" | tr -d '[:space:]')"
+        if ! _valid_cert_domain "$domain"; then
+          warn "域名标识格式不合法或为空，已取消操作"
+          press_any_key
+          continue
+        fi
         read -p "cert.pem 绝对路径: " cpath
         read -p "key.pem 绝对路径: " kpath
-        if [ -f "$cpath" ] && [ -f "$kpath" ] && [ -n "$domain" ]; then
+        if [ -f "$cpath" ] && [ -f "$kpath" ]; then
           mkdir -p "$DOMAIN_CERT_DIR/$domain"
           cp "$cpath" "$DOMAIN_CERT_DIR/$domain/cert.pem"
           cp "$kpath" "$DOMAIN_CERT_DIR/$domain/key.pem"
@@ -2326,8 +2337,8 @@ menu_domain_cert() {
       3)
         read -p "要续期的域名: " domain
         domain="$(echo "$domain" | tr -d '[:space:]')"
-        if [ -z "$domain" ]; then
-          warn "未输入域名，已取消操作"
+        if ! _valid_cert_domain "$domain"; then
+          warn "域名格式不合法或为空，已取消操作"
           press_any_key
           continue
         fi
@@ -2954,6 +2965,7 @@ CERTEOF
     CUSTOM_OUT_TYPE="$(grep '^TYPE=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
     local o_addr o_port o_user o_pass o_lport o_sni o_insecure
     o_addr="$(grep '^ADDR=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
+    o_addr="${o_addr#\[}"; o_addr="${o_addr%\]}"
     o_port="$(grep '^PORT=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
     o_user="$(grep '^USER=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
     o_pass="$(grep '^PASS=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
@@ -3263,7 +3275,7 @@ CERTEOF
 
   [ -z "$_inbounds" ] && die "所有协议均校验失败，无法启动"
 
-  # 根据 IP_VERSION (4 / 6 / auto) 生成 sing-box v1.14+ 标准 DNS 与默认解析策略
+  # 始终输出 sing-box v1.14+ 标准 DNS 与 default_domain_resolver（兼容 WARP / 域名落地出站，IP_VERSION=4/6 附加策略）
   local DNS_JSON="" _RESOLVER_JSON="" _dns_strat=""
   case "$IP_VERSION" in
     4) _dns_strat="prefer_ipv4" ;;
@@ -3277,6 +3289,12 @@ CERTEOF
     \"strategy\": \"${_dns_strat}\"
   }"
     _RESOLVER_JSON="\"default_domain_resolver\": { \"server\": \"dns-local\", \"strategy\": \"${_dns_strat}\" }"
+  else
+    DNS_JSON=",
+  \"dns\": {
+    \"servers\": [{ \"type\": \"local\", \"tag\": \"dns-local\" }]
+  }"
+    _RESOLVER_JSON="\"default_domain_resolver\": { \"server\": \"dns-local\" }"
   fi
 
   local ROUTE_JSON=""

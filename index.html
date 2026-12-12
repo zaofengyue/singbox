@@ -404,11 +404,11 @@
   }
 
   function formatVal(v, forceQuote){
-    if(forceQuote || /[\s"'\\`$|&;()<>]/.test(v)) return `'${String(v).replace(/'/g, `'\\''`)}'`;
+    if(forceQuote || /[\s"'\\`$|&;()<>*?[\]#!~]/.test(v)) return `'${String(v).replace(/'/g, `'\\''`)}'`;
     return v;
   }
   function formatValHtml(v, forceQuote){
-    if(forceQuote || /[\s"'\\`$|&;()<>]/.test(v)) return `'${escapeHtml(String(v).replace(/'/g, `'\\''`))}'`;
+    if(forceQuote || /[\s"'\\`$|&;()<>*?[\]#!~]/.test(v)) return `'${escapeHtml(String(v).replace(/'/g, `'\\''`))}'`;
     return escapeHtml(v);
   }
 

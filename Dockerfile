@@ -36,7 +36,7 @@ RUN set -eux; \
     ln -sf /opt/node-core/node-bridge /usr/local/bin/node-bridge; \
     ln -sf /opt/node-core/node-bridge /usr/local/bin/node-tunnel; \
     ln -sf /opt/node-core/node-metrics /usr/local/bin/node-metrics; \
-    chmod -R 755 /opt/node-core /usr/local/bin
+    chmod -R 755 /opt/node-core
 
 COPY nodejs/ ./
 

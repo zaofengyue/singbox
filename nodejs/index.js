@@ -1368,7 +1368,7 @@ async function main() {
     });
   }
 
-  // ───── 新增：Socks5（可选，TCP） ─────
+  // ───── 新增：Socks5（可选） ─────
   if (s5Active) {
     console.log(`启用服务通道 [tcp-3]，端口 ${S5_PORT}`);
     inbounds.push({
@@ -1376,7 +1376,6 @@ async function main() {
       tag: 's5-in',
       listen: '::',
       listen_port: parseInt(S5_PORT),
-      network: 'tcp',
       users: [
         {
           username: UUID.substring(0, 8),
@@ -1746,10 +1745,9 @@ async function main() {
     }
 
     console.log('正在向 Telegram Bot 推送服务配置...');
-    sendTelegramMessage(TG_BOT_TOKEN, TG_CHAT_ID, tgText).then((ok) => {
-      if (ok) console.log('Telegram 配置推送成功');
-      else console.warn('Telegram 配置推送失败，请检查 Token 与 Chat ID');
-    });
+    const tgOk = await sendTelegramMessage(TG_BOT_TOKEN, TG_CHAT_ID, tgText);
+    if (tgOk) console.log('Telegram 配置推送成功');
+    else console.warn('Telegram 配置推送失败，请检查 Token 与 Chat ID');
   }
 
   // ── 控制台日志显示与自动维护 ────────────────
@@ -1810,7 +1808,6 @@ async function main() {
         console.log('====================================================');
         console.log(`[系统提示] 初始化阶段已完成（已运行 ${LOG_CLEAR_MINUTES} 分钟），控制台已转入静默模式。`);
         console.log(`启动临时缓存已释放完毕，服务在后台持续稳定运行。`);
-        console.log(`若需获取订阅链接，可访问订阅地址: ${subDisplayUrl}`);
         console.log('====================================================');
       }, LOG_CLEAR_MINUTES * 60 * 1000).unref();
     }

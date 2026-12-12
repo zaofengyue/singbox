@@ -9,6 +9,9 @@ on:
       - 'turn2socks/**'
       - '.github/workflows/build.yml'
   workflow_dispatch:
+concurrency:
+  group: build-and-push-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -76,10 +79,12 @@ jobs:
         env:
           DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
+          OWNER_LOWER="$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
           {
             echo "tags<<EOF"
-            echo "ghcr.io/${{ github.repository_owner }}/sbx:latest"
+            echo "ghcr.io/${OWNER_LOWER}/sbx:latest"
             if [ -n "$DH_USER" ] && [ -n "$DH_TOKEN" ]; then
               echo "docker.io/${DH_USER}/sbx:latest"
               echo "EOF"

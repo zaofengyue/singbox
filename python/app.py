@@ -985,10 +985,11 @@ def start_argo_tunnel_service(cf_bin: str, argo_port: int, argo_domain: str, arg
         log.info("配置固定边缘桥接 (模式: %s)...", proto_desc)
         args = [
             "tunnel", "--edge-ip-version", "auto",
-            "--no-autoupdate", "run",
+            "--no-autoupdate",
         ]
         if argo_protocol:
             args.extend(["--protocol", argo_protocol])
+        args.append("run")
 
         cf_env = os.environ.copy()
         cf_env["TUNNEL_TOKEN"] = argo_auth
@@ -1216,7 +1217,7 @@ def handle_http_response(client_sock: socket.socket, header_part: bytes, sub_pat
         # 清除 URL 末尾多余的斜杠、英文句号与中文句号，保障订阅链接兼容容错
         clean_path = re.sub(r"[/.。]+$", "", path) or "/"
 
-        base_headers = "Server: nginx/1.24.0\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n"
+        base_headers = "Server: nginx/1.24.0\r\nConnection: close\r\n"
 
         if path == "/robots.txt":
             body = b"User-agent: *\nDisallow: /"
@@ -1436,7 +1437,7 @@ def main():
 
     if not node_uuid:
         node_uuid = str(uuid.uuid4()).lower()
-        log.info("生成新服务 UUID: %s", node_uuid)
+        log.info("已自动生成服务凭据")
 
     atomic_write_secure(UUID_FILE, node_uuid)
     trojan_pass = node_uuid
@@ -1684,7 +1685,6 @@ def main():
         log.info("启用服务通道 [tcp-3]，端口 %s", s5_port)
         inbounds.append({
             "type": "socks", "tag": "s5-in", "listen": "::", "listen_port": s5_port,
-            "network": "tcp",
             "users": [{"username": node_uuid[:8], "password": node_uuid[-12:]}],
         })
 
@@ -2030,7 +2030,6 @@ def main():
                 print("====================================================")
                 print(f"[系统提示] 初始化阶段已完成（已运行 {log_clear_minutes} 分钟），控制台已转入静默模式。")
                 print("启动临时缓存已释放完毕，服务在后台持续稳定运行。")
-                print(f"若需获取订阅链接，可访问订阅地址: {sub_display_url}")
                 print("====================================================")
 
             threading.Thread(target=_auto_clear, daemon=True, name="LogClearThread").start()
