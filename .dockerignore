@@ -1,0 +1,12 @@
+.git
+.github
+python
+turn2socks
+singbox.sh
+index.html
+README.md
+CHANGELOG.md
+*.zip
+*.log
+__pycache__
+node_modules

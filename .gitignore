@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.bak
+*.tmp
+.DS_Store
+node_modules/
+sub.txt
+sbx.zip
+index.obf.js
+release/
+turn2socks-linux-*

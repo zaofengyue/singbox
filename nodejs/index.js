@@ -1732,7 +1732,10 @@ async function main() {
   if (TG_BOT_TOKEN && TG_CHAT_ID) {
     const escapedName  = escapeHtml(NAME);
     const escapedSub   = escapeHtml(subDisplayUrl);
-    const escapedLinks = escapeHtml(links.join('\n\n'));
+    let escapedLinks   = escapeHtml(links.join('\n\n'));
+    if (escapedLinks.length > 2800) {
+      escapedLinks = escapedLinks.slice(0, 2800) + '\n...(配置项较多，请直接使用订阅链接)...';
+    }
     let tgText = `🚀 <b>Singbox 服务部署成功</b>\n\n` +
       `📌 <b>服务标识:</b> <code>${escapedName}</code>\n` +
       `🌐 <b>订阅地址:</b> <code>${escapedSub}</code>\n` +

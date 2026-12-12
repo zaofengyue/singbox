@@ -104,7 +104,8 @@ get_val() {
   [ -z "$_val" ] && return 0
   _val="${_val#\"}"
   _val="${_val%\"}"
-  printf '%s' "$_val" | sed -e 's/\\\\/\x01/g' -e 's/\\"/"/g' -e 's/\\\$/$/g' -e 's/\\`/`/g' -e 's/\x01/\\/g'
+  local _sep=$'\001'
+  printf '%s' "$_val" | sed -e "s/\\\\\\\\/${_sep}/g" -e 's/\\"/"/g' -e 's/\\\$/$/g' -e 's/\\`/`/g' -e "s/${_sep}/\\\\/g"
 }
 
 # ── 转义工具函数(用于配置文件写入,防止被当做代码执行注入命令) ─────────────────
@@ -156,25 +157,11 @@ set_val() {
     chmod 700 "$LEGACY_WRAPPER" 2>/dev/null || true
   fi
 
-  if [ -f "$SVCFILE" ]; then
+  if [ -f "$SVCFILE" ] && grep -q "^Environment=${key}=" "$SVCFILE" 2>/dev/null; then
+    # 清理旧版冗余的 Environment= 覆盖项，统一由 EnvironmentFile=$ENV_FILE 提供配置
     local _tmp3
     _tmp3="$(mktemp "${APP_DIR}/.svc.XXXXXX" 2>/dev/null || mktemp /tmp/.svc.XXXXXX)"
-    local _line3 _inserted3=0
-    while IFS= read -r _line3 || [ -n "$_line3" ]; do
-      case "$_line3" in
-        "Environment=${key}="*) continue ;;
-        "[Install]"*)
-          if [ "$_inserted3" = "0" ]; then
-            printf 'Environment=%s=%s\n' "$key" "$_esc" >> "$_tmp3"
-            _inserted3=1
-          fi
-          ;;
-      esac
-      printf '%s\n' "$_line3" >> "$_tmp3"
-    done < "$SVCFILE"
-    if [ "$_inserted3" = "0" ]; then
-      printf 'Environment=%s=%s\n' "$key" "$_esc" >> "$_tmp3"
-    fi
+    grep -v "^Environment=${key}=" "$SVCFILE" > "$_tmp3" 2>/dev/null || true
     mv "$_tmp3" "$SVCFILE"
     systemctl --user daemon-reload 2>/dev/null || true
   fi
@@ -205,7 +192,8 @@ load_env_file() {
     _val="${_line#*=}"
     _val="${_val#\"}"
     _val="${_val%\"}"
-    _val="$(printf '%s' "$_val" | sed -e 's/\\\\/\x01/g' -e 's/\\"/"/g' -e 's/\\\$/$/g' -e 's/\\`/`/g' -e 's/\x01/\\/g')"
+    local _sep=$'\001'
+    _val="$(printf '%s' "$_val" | sed -e "s/\\\\\\\\/${_sep}/g" -e 's/\\"/"/g' -e 's/\\\$/$/g' -e 's/\\`/`/g' -e "s/${_sep}/\\\\/g")"
     printf -v "$_key" '%s' "$_val"
     export "$_key"
   done < "$_src"
@@ -311,7 +299,7 @@ nat64_restore_temp() {
 ensure_basic_deps() {
   nat64_enable_temp
   local _missing=""
-  command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || _missing="$_missing curl"
+  command -v curl    >/dev/null 2>&1 || _missing="$_missing curl"
   command -v tar     >/dev/null 2>&1 || _missing="$_missing tar"
   command -v openssl >/dev/null 2>&1 || _missing="$_missing openssl"
   # ca-certificates 没有对应的可执行命令，用证书目录探测大致是否已装
@@ -2798,19 +2786,25 @@ do_run() {
   NAME_ENCODED="$(url_encode "$NAME")"
 
   # ── 网络拓扑探测与入站直连 IP 判定 ──
-  local _has_local_v4=0 _local_v4=""
+  local _has_local_v4=0 _has_public_v4=0 _local_v4_list="" _v4_cand
   if command -v ip >/dev/null 2>&1; then
-    _local_v4="$(ip -4 addr show scope global 2>/dev/null | grep -oE 'inet [0-9.]+' | head -1 | awk '{print $2}')"
+    _local_v4_list="$(ip -4 addr show scope global 2>/dev/null | grep -oE 'inet [0-9.]+' | awk '{print $2}')"
   elif command -v ifconfig >/dev/null 2>&1; then
-    _local_v4="$(ifconfig 2>/dev/null | grep -Eo 'inet (addr:)?([0-9]*\.){3}[0-9]*' | grep -v '127.0.0.1' | head -1 | awk '{print $NF}' | tr -d 'addr:')"
+    _local_v4_list="$(ifconfig 2>/dev/null | grep -Eo 'inet (addr:)?([0-9]*\.){3}[0-9]*' | grep -v '127.0.0.1' | awk '{print $NF}' | tr -d 'addr:')"
   fi
-  [ -n "$_local_v4" ] && _has_local_v4=1
+  for _v4_cand in $_local_v4_list; do
+    _has_local_v4=1
+    if ! _is_private_ip "$_v4_cand"; then
+      _has_public_v4=1
+      break
+    fi
+  done
 
   local _is_pure_ipv6=0
   [ "$_has_local_v4" = "0" ] && _is_pure_ipv6=1
 
   local _is_nat_v4=0
-  if [ "$_has_local_v4" = "1" ] && _is_private_ip "$_local_v4"; then
+  if [ "$_has_local_v4" = "1" ] && [ "$_has_public_v4" = "0" ]; then
     _is_nat_v4=1
   fi
 
@@ -2986,6 +2980,7 @@ CERTEOF
       w_priv="$(grep '^PRIV_KEY=' "$WARP_CONF" | cut -d'=' -f2-)"
       w_peer="$(grep '^PEER_PUB_KEY=' "$WARP_CONF" | cut -d'=' -f2-)"
       w_v4="$(grep '^IPV4=' "$WARP_CONF" | cut -d'=' -f2-)"
+      w_v4="${w_v4%%/*}"
       w_v4="${w_v4%:*}"
       case "$w_v4" in
         162.159.*|"") w_v4="172.16.0.2" ;;
@@ -3010,6 +3005,7 @@ CERTEOF
       [ -z "$w_res" ] && w_res="0, 0, 0"
       [ -z "$w_ep" ] && w_ep="engage.cloudflareclient.com:2408"
       w_host="${w_ep%:*}"
+      w_host="${w_host#\[}"; w_host="${w_host%\]}"
       w_port="${w_ep##*:}"
       [ -z "$w_port" ] && w_port=2408
       w_host="$(json_escape "$w_host")"

@@ -317,16 +317,24 @@ def resolve_prefer_host(argo_host: str) -> str:
     if user_defined:
         return user_defined
 
-    # 2. 自动从候选池探活，选第一个能 DNS 解析的
+    # 2. 自动从候选池探活，选第一个能 DNS 解析的（带 3 秒超时熔断，与 Node.js 对齐）
     for candidate in CF_PREFER_HOST_CANDIDATES:
-        try:
-            socket.getaddrinfo(candidate, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)
-            return candidate  # 解析成功，采用此候选
-        except OSError:
-            log.warning("[优选域名] %s DNS 解析失败，尝试下一个候选...", candidate)
+        ok = [False]
+        def _probe(host_name=candidate, flag=ok):
+            try:
+                socket.getaddrinfo(host_name, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                flag[0] = True
+            except OSError:
+                pass
+        t = threading.Thread(target=_probe, daemon=True)
+        t.start()
+        t.join(timeout=3.0)
+        if ok[0]:
+            return candidate
+        log.warning("[边缘路由] %s 解析超时或失败，尝试下一候选...", candidate)
 
-    # 3. 全部候选池均不可达，兜底使用 Argo 隧道域名本身
-    log.warning("[优选域名] 所有候选域名 DNS 解析均失败，已自动兜底至 Argo 隧道域名: %s", argo_host)
+    # 3. 全部候选池均不可达，兜底使用默认入口域名
+    log.warning("[边缘路由] 候选解析均不可达，已自动回退至默认入口: %s", argo_host)
     return argo_host
 
 # ──────────────────────────────────────────────
@@ -1496,7 +1504,8 @@ def main():
     # 6. 服务名称与公网 IP 格式校验
     name = (CONF_NAME or os.environ.get("NAME", "")).strip()
     if not name:
-        country = _http_get_text("https://ipinfo.io/country") or _http_get_text("https://ifconfig.co/country-iso")
+        raw_country = (_http_get_text("https://ipinfo.io/country") or _http_get_text("https://ifconfig.co/country-iso")).strip().upper()
+        country = raw_country if re.match(r"^[A-Z]{2}$", raw_country) else ""
         asn_org = _http_get_text("https://ipinfo.io/org") or _http_get_text("https://ifconfig.co/org")
         if asn_org:
             asn_org = re.sub(r"^AS\d+\s+", "", asn_org)

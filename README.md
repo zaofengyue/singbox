@@ -144,4 +144,4 @@ bash <(wget -qO- https://raw.githubusercontent.com/zaofengyue/singbox/main/singb
 - 本工具仅供学习与网络运维技术研究使用，请遵守当地法律法规。
 - **临时隧道与固定隧道**：临时隧道在容器或服务重启后域名会重新分配，需要重新获取订阅；如需长期稳定使用，建议配置 Cloudflare 固定隧道（`ARGO_DOMAIN` + `ARGO_AUTH`）。
 - **证书验证**：Hysteria2 / TUIC 默认使用自签证书，客户端连接时需开启“允许跳过证书验证”（`AllowInsecure` / `Insecure`）。
-- **小内存与容器友好**：Docker 镜像已内置对应架构二进制与 openssl，秒级离线冷启动；Node.js 和 Python 版针对 Alpine/musl 环境深度优化，支持内存防膨胀（`GOMEMLIMIT`）与单进程运行模式。
+- **小内存与容器友好**：Docker 镜像已内置对应架构二进制与 openssl，秒级离线冷启动；Node.js 和 Python 版针对 Alpine/musl 环境深度优化，支持配置零落盘与单进程运行模式。
