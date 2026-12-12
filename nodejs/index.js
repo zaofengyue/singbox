@@ -64,7 +64,13 @@ function killStaleByTag(tags = PROC_TAGS) {
     }
   } catch {}
   for (const tag of tags) {
-    try { spawnSync('pkill', [...uidArgs, '-f', tag], { stdio: 'ignore' }); } catch {}
+    try {
+      const res = spawnSync('pkill', [...uidArgs, '-f', tag], { stdio: ['ignore', 'ignore', 'pipe'] });
+      // BusyBox pkill 不支持 -u 参数时自动降级为 pkill -f
+      if (uidArgs.length && res.stderr && /option|usage/i.test(res.stderr.toString())) {
+        spawnSync('pkill', ['-f', tag], { stdio: 'ignore' });
+      }
+    } catch {}
   }
 }
 
@@ -182,10 +188,10 @@ const WS_PATH_VMESS  = '/fengyue-vm';
 const WS_PATH_VLESS  = '/fengyue-vl';
 const WS_PATH_TROJAN = '/fengyue-tr';
 
-// Argo 三协议固定内部端口
-const V_VMESS_PORT  = 10000;
-const V_VLESS_PORT  = 10001;
-const V_TROJAN_PORT = 10002;
+// Argo 三协议默认内部端口（若与外部 PORT 冲突将在 main 中自动避让）
+let V_VMESS_PORT  = 10000;
+let V_VLESS_PORT  = 10001;
+let V_TROJAN_PORT = 10002;
 
 // Cloudflare 优选 Fallback 候选池（按优先级排列，探活失败后依次降级，最终兜底到 Argo HOST）
 const CF_PREFER_HOST_CANDIDATES = [
@@ -224,12 +230,12 @@ async function resolvePreferHost(argoHost) {
       ]);
       return candidate; // 解析成功，采用此候选
     } catch {
-      console.warn(`[优选域名] ${candidate} DNS 解析失败或超时，尝试下一个候选...`);
+      console.warn(`[边缘路由] ${candidate} 解析超时或失败，尝试下一候选...`);
     }
   }
 
-  // 3. 全部候选池均不可达，兜底使用 Argo 隧道域名本身（只要隧道在线必然可达）
-  console.warn(`[优选域名] 所有候选域名 DNS 解析均失败，已自动兜底至 Argo 隧道域名: ${argoHost}`);
+  // 3. 全部候选池均不可达，兜底使用隧道域名本身
+  console.warn(`[边缘路由] 候选解析均不可达，已自动回退至默认入口: ${argoHost}`);
   return argoHost;
 }
 
@@ -438,10 +444,15 @@ function findFile(dir, names) {
   return null;
 }
 
-function launchWithLog(bin, args, opts, logFile) {
+function launchWithLog(bin, args, opts, logFile, stdinData = null) {
   const fd = fs.openSync(logFile, 'a');
   try {
-    return spawn(bin, args, { ...opts, stdio: ['ignore', fd, fd] });
+    const child = spawn(bin, args, { ...opts, stdio: [stdinData !== null ? 'pipe' : 'ignore', fd, fd] });
+    if (stdinData !== null && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(stdinData);
+    }
+    return child;
   } finally {
     try { fs.closeSync(fd); } catch {}
   }
@@ -655,7 +666,7 @@ function findUsableBinary(candidates, kind, testArgs = ['version']) {
 function getSbCandidatePaths() {
   return os.platform() === 'win32'
     ? [SB_BIN_PATH, 'C:\\sing-box\\sing-box.exe']
-    : [SB_BIN_PATH, '/usr/local/bin/node-worker', '/usr/local/bin/sing-box', '/usr/bin/sing-box'];
+    : [SB_BIN_PATH, '/usr/local/bin/node-worker', '/opt/node-core/node-worker', '/usr/local/bin/sing-box', '/usr/bin/sing-box'];
 }
 
 async function downloadSingBox() {
@@ -688,7 +699,7 @@ async function downloadSingBox() {
       const sha256 = await getAssetSha256('SagerNet/sing-box', ver, tarName);
       const tmpArchive = `${CORE_DIR}/.worker_${Date.now()}.${ext}`;
       const workDir    = `${CORE_DIR}/.extract_${Date.now()}`;
-      console.log(`正在尝试下载核心组件 (${tarName})...`);
+      console.log(`正在尝试下载核心组件 (${platform}-${arch}${suffix})...`);
       try {
         await download(url, tmpArchive, { kind: ext === 'zip' ? 'zip' : 'gzip', minSize: 1 << 20, sha256 });
         fs.mkdirSync(workDir, { recursive: true });
@@ -703,14 +714,14 @@ async function downloadSingBox() {
         fs.copyFileSync(bin, SB_BIN_PATH);
         makeExecutable(SB_BIN_PATH);
         if (existingBinaryIsHealthy(SB_BIN_PATH, kind, 1 << 20, ['version'])) {
-          console.log(`核心组件部署并验证成功: ${tarName}`);
+          console.log(`核心组件部署并验证成功 (${platform}-${arch}${suffix})`);
           return true;
         } else {
-          console.warn(`核心组件 (${tarName}) 下载完成但无法在当前环境执行，尝试备选版本...`);
+          console.warn(`核心组件 (${platform}-${arch}${suffix}) 下载完成但无法在当前环境执行，尝试备选版本...`);
           try { fs.unlinkSync(SB_BIN_PATH); } catch {}
         }
       } catch (err) {
-        console.warn(`核心组件 (${tarName}) 获取失败: ${err.message}`);
+        console.warn(`核心组件 (${platform}-${arch}${suffix}) 获取失败: ${err.message}`);
       } finally {
         try { fs.rmSync(tmpArchive, { force: true }); } catch {}
         try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
@@ -743,6 +754,7 @@ async function downloadCloudflared() {
   }
   if (fs.existsSync('/usr/local/bin/node-bridge') && existingBinaryIsHealthy('/usr/local/bin/node-bridge', kind, 1 << 20, ['version'])) return '/usr/local/bin/node-bridge';
   if (fs.existsSync('/usr/local/bin/node-tunnel') && existingBinaryIsHealthy('/usr/local/bin/node-tunnel', kind, 1 << 20, ['version'])) return '/usr/local/bin/node-tunnel';
+  if (fs.existsSync('/opt/node-core/node-bridge') && existingBinaryIsHealthy('/opt/node-core/node-bridge', kind, 1 << 20, ['version'])) return '/opt/node-core/node-bridge';
   if (fs.existsSync('/usr/local/bin/cloudflared') && existingBinaryIsHealthy('/usr/local/bin/cloudflared', kind, 1 << 20, ['version'])) return '/usr/local/bin/cloudflared';
   const table = {
     linux:  { x64: 'linux-amd64', arm64: 'linux-arm64', arm: 'linux-arm' },
@@ -805,6 +817,7 @@ async function downloadKomariAgent() {
     KOMARI_BIN_PATH,
     '/usr/local/bin/node-metrics',
     '/usr/local/bin/komari-agent',
+    '/opt/node-core/node-metrics',
     '/root/.cache/node-core/node-metrics'
   ];
   for (const p of candidatePaths) {
@@ -822,7 +835,7 @@ async function downloadKomariAgent() {
 
   const arch = detectArch();
   if (arch !== 'amd64' && arch !== 'arm64') {
-    console.warn(`Komari 官方探针暂不支持当前 CPU 架构 (${os.arch()})，仅支持 x86_64 与 aarch64`);
+    console.warn(`监控探针暂不支持当前 CPU 架构 (${os.arch()})，仅支持 x86_64 与 aarch64`);
     return null;
   }
   const ext = platform === 'windows' ? '.exe' : '';
@@ -831,7 +844,7 @@ async function downloadKomariAgent() {
   const sha256 = await getAssetSha256('komari-monitor/komari-agent', 'latest', fileName);
 
   fs.mkdirSync(CORE_DIR, { recursive: true });
-  console.log(`正在下载监控探针 (${fileName})...`);
+  console.log(`正在下载监控探针 (${platform}-${arch})...`);
   try {
     await download(url, KOMARI_BIN_PATH, { kind, minSize: 1 << 20, sha256 });
     makeExecutable(KOMARI_BIN_PATH);
@@ -857,8 +870,8 @@ function setupContainerUptime() {
     uptimeTimer = setInterval(() => {
       const elapsed = Math.floor(Date.now() / 1000) - startTime;
       try {
-        fs.writeFileSync(fakeFile + '.tmp', `${elapsed}.00 ${elapsed}.00\n`);
-        fs.renameSync(fakeFile + '.tmp', fakeFile);
+        // bind-mount 绑定的是目标 inode，必须原地覆写同一文件而非 rename 替换 inode
+        fs.writeFileSync(fakeFile, `${elapsed}.00 ${elapsed}.00\n`);
       } catch {}
     }, 2000);
     uptimeTimer.unref();
@@ -877,13 +890,13 @@ function startArgoTunnel(cfBin, argoPort, argoDomain, argoAuth, argoProtocol = '
     const protoDesc = argoProtocol || 'auto (QUIC优先)';
 
     if (argoDomain && argoAuth) {
-      console.log(`启动固定 Argo 桥接服务 (协议: ${protoDesc})...`);
+      console.log(`启动固定边缘桥接服务 (模式: ${protoDesc})...`);
       const cfArgs = ['tunnel', '--edge-ip-version', 'auto', '--no-autoupdate'];
       if (argoProtocol) cfArgs.push('--protocol', argoProtocol);
       cfArgs.push('run');
 
       const cfEnv = { ...process.env, TUNNEL_TOKEN: argoAuth };
-      superviseProcess('Argo固定隧道', () => {
+      superviseProcess('固定桥接进程', () => {
         return spawn(cfBin, cfArgs, {
           argv0: os.platform() !== 'win32' ? 'node /app/bridge.js' : undefined,
           stdio: 'ignore',
@@ -892,7 +905,7 @@ function startArgoTunnel(cfBin, argoPort, argoDomain, argoAuth, argoProtocol = '
       });
       setTimeout(() => resolve(argoDomain), 3000);
     } else {
-      console.log(`启动临时 Argo 桥接服务 (协议: ${protoDesc})...`);
+      console.log(`启动临时边缘桥接服务 (模式: ${protoDesc})...`);
       const cfArgs = ['tunnel', '--edge-ip-version', 'auto', '--no-autoupdate'];
       if (argoProtocol) cfArgs.push('--protocol', argoProtocol);
       cfArgs.push('--url', `http://127.0.0.1:${argoPort}`);
@@ -900,7 +913,7 @@ function startArgoTunnel(cfBin, argoPort, argoDomain, argoAuth, argoProtocol = '
       let argoHost = '';
       let resolved = false;
 
-      superviseProcess('Argo临时隧道', () => {
+      superviseProcess('临时桥接进程', () => {
         const cf = spawn(cfBin, cfArgs, {
           argv0: os.platform() !== 'win32' ? 'node /app/bridge.js' : undefined,
           stdio: ['ignore', 'ignore', 'pipe']
@@ -912,7 +925,7 @@ function startArgoTunnel(cfBin, argoPort, argoDomain, argoAuth, argoProtocol = '
             const newHost = match[1];
             if (newHost !== argoHost) {
               argoHost = newHost;
-              console.log(`临时隧道域名: ${argoHost}`);
+              console.log(`边缘桥接域名已分配`);
               if (!resolved) {
                 resolved = true;
                 resolve(argoHost);
@@ -928,7 +941,7 @@ function startArgoTunnel(cfBin, argoPort, argoDomain, argoAuth, argoProtocol = '
       setTimeout(() => {
         if (!resolved) {
           resolved = true;
-          console.log('临时隧道域名获取超时');
+          console.log('边缘桥接域名获取超时');
           resolve('');
         }
       }, 30000);
@@ -993,16 +1006,23 @@ async function main() {
     : await getFreePort();
 
   const SUB_RAW  = PRESET_SUB || process.env.SUB || 'sub';
-  const SUB_PATH = '/' + SUB_RAW.replace(/^\//, '');
+  const SUB_PATH = '/' + (SUB_RAW.replace(/^\/+|[/.\u3002]+$/g, '') || 'sub');
 
   // ── HTTP 服务（伪装页 + 订阅）提前监听，确保 PaaS 平台健康检查秒过 ──
-  const htmlPath = path.join(__dirname, 'index.html');
-  const INDEX_HTML = fs.existsSync(htmlPath)
-    ? fs.readFileSync(htmlPath, 'utf8')
-    : (fs.existsSync('./index.html')
-      ? fs.readFileSync('./index.html', 'utf8')
-      : '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Welcome</title></head>' +
-        '<body><h1>Hello World</h1></body></html>');
+  const defaultHtml = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Welcome</title></head>' +
+    '<body><h1>Hello World</h1></body></html>';
+  let INDEX_HTML = defaultHtml;
+  for (const hp of [path.join(__dirname, 'index.html'), './index.html']) {
+    if (fs.existsSync(hp)) {
+      try {
+        const content = fs.readFileSync(hp, 'utf8');
+        if (!/<title>[^<]*singbox/i.test(content)) {
+          INDEX_HTML = content;
+          break;
+        }
+      } catch {}
+    }
+  }
 
   function handleHttp(req, res) {
     const url = req.url.split('?')[0];
@@ -1064,9 +1084,11 @@ async function main() {
   const ARGO_DOMAIN = PRESET_ARGO_DOMAIN || process.env.ARGO_DOMAIN || '';
   const ARGO_AUTH   = PRESET_ARGO_AUTH   || process.env.ARGO_AUTH   || '';
 
-  const ARGO_PORT = (ARGO_DOMAIN && ARGO_AUTH)
-    ? parseInt(PRESET_ARGO_PORT || process.env.ARGO_PORT || '8001')
-    : await getFreePort();
+  const ARGO_PORT = DISABLE_ARGO
+    ? 0
+    : ((ARGO_DOMAIN && ARGO_AUTH)
+      ? parseInt(PRESET_ARGO_PORT || process.env.ARGO_PORT || '8001')
+      : await getFreePort());
 
   const ARGO_PROTOCOL = (PRESET_ARGO_PROTOCOL || process.env.ARGO_PROTOCOL || '').trim();
 
@@ -1096,7 +1118,7 @@ async function main() {
   const LOG_CLEAR_MINUTES = parseInt(PRESET_LOG_CLEAR_MINUTES || process.env.LOG_CLEAR_MINUTES || '2');
   const TG_BOT_TOKEN      = PRESET_TG_BOT_TOKEN || process.env.TG_BOT_TOKEN || '';
   const TG_CHAT_ID        = PRESET_TG_CHAT_ID   || process.env.TG_CHAT_ID   || '';
-  const SINGLE_PROCESS    = (PRESET_SINGLE_PROCESS || process.env.SINGLE_PROCESS || '').toLowerCase() === 'true';
+  const SINGLE_PROCESS    = (PRESET_SINGLE_PROCESS || process.env.SINGLE_PROCESS || process.env.FOREGROUND_CORE || '').toLowerCase() === 'true';
   const FOREGROUND_CORE   = SINGLE_PROCESS && DISABLE_ARGO && !(KOMARI_DOMAIN && KOMARI_TOKEN);
 
   // 节点名称（若预设了 NAME 则跳过额外的地理位置网络探测以加快启动）
@@ -1107,10 +1129,28 @@ async function main() {
     NAME = COUNTRY && ASN_ORG ? `${COUNTRY}-${ASN_ORG}` : COUNTRY ? `${COUNTRY}-sb` : 'sb';
   }
 
-  // 公网 IP（可选协议订阅需要，新增 S5/AnyTLS 也依赖公网IP）
-  const PUBLIC_IP = (HY2_PORT || TUIC_PORT || REALITY_PORT || SS_PORT || S5_PORT || ANYTLS_PORT)
+  // 公网 IP（可选协议订阅及 DISABLE_ARGO 时均需要）
+  const PUBLIC_IP = (HY2_PORT || TUIC_PORT || REALITY_PORT || SS_PORT || S5_PORT || ANYTLS_PORT || DISABLE_ARGO)
     ? await getPublicIP()
     : '';
+
+  // 避免内部 WS 分发端口与外部 PORT（如 Render 默认 PORT=10000）或 ARGO_PORT 冲突
+  if (!DISABLE_ARGO) {
+    const reservedInternal = new Set([INBOUND_PORT, ARGO_PORT]);
+    const pickInternalPort = async (preferred) => {
+      if (!reservedInternal.has(preferred)) {
+        reservedInternal.add(preferred);
+        return preferred;
+      }
+      let p = await getFreePort();
+      while (reservedInternal.has(p)) p = await getFreePort();
+      reservedInternal.add(p);
+      return p;
+    };
+    V_VMESS_PORT  = await pickInternalPort(V_VMESS_PORT);
+    V_VLESS_PORT  = await pickInternalPort(V_VLESS_PORT);
+    V_TROJAN_PORT = await pickInternalPort(V_TROJAN_PORT);
+  }
 
   // ── sing-box 配置 ──────────────────────────
   const inbounds = DISABLE_ARGO ? [] : [
@@ -1148,8 +1188,8 @@ async function main() {
   // ── 端口唯一性检测 ──────────────────────────────────────────────────────
   const usedPorts = new Set();
   usedPorts.add(`tcp:${INBOUND_PORT}`);
-  usedPorts.add(`tcp:${ARGO_PORT}`);
   if (!DISABLE_ARGO) {
+    usedPorts.add(`tcp:${ARGO_PORT}`);
     usedPorts.add(`tcp:${V_VMESS_PORT}`);
     usedPorts.add(`tcp:${V_VLESS_PORT}`);
     usedPorts.add(`tcp:${V_TROJAN_PORT}`);
@@ -1170,15 +1210,14 @@ async function main() {
   const s5Active      = portOk(S5_PORT,      'tcp');
   const anytlsActive  = portOk(ANYTLS_PORT,  'tcp');
 
-  if (HY2_PORT     && !hy2Active)     console.warn(`警告: HY2_PORT(${HY2_PORT}) 端口冲突或无效，Hysteria2 已跳过`);
-  if (TUIC_PORT    && !tuicActive)    console.warn(`警告: TUIC_PORT(${TUIC_PORT}) 端口冲突或无效，TUIC 已跳过`);
-  if (REALITY_PORT && !realityActive) console.warn(`警告: REALITY_PORT(${REALITY_PORT}) 端口冲突或无效，Reality 已跳过`);
-  if (SS_PORT      && !ssActive)      console.warn(`警告: SS_PORT(${SS_PORT}) 端口冲突或无效，Shadowsocks 已跳过`);
-  if (S5_PORT      && !s5Active)      console.warn(`警告: S5_PORT(${S5_PORT}) 端口冲突或无效，Socks5 已跳过`);
-  if (ANYTLS_PORT  && !anytlsActive)  console.warn(`警告: ANYTLS_PORT(${ANYTLS_PORT}) 端口冲突或无效，AnyTLS 已跳过`);
+  if (HY2_PORT     && !hy2Active)     console.warn(`警告: 端口(${HY2_PORT}) 冲突或无效，通道 udp-1 已跳过`);
+  if (TUIC_PORT    && !tuicActive)    console.warn(`警告: 端口(${TUIC_PORT}) 冲突或无效，通道 udp-2 已跳过`);
+  if (REALITY_PORT && !realityActive) console.warn(`警告: 端口(${REALITY_PORT}) 冲突或无效，通道 tcp-1 已跳过`);
+  if (SS_PORT      && !ssActive)      console.warn(`警告: 端口(${SS_PORT}) 冲突或无效，通道 tcp-2 已跳过`);
+  if (S5_PORT      && !s5Active)      console.warn(`警告: 端口(${S5_PORT}) 冲突或无效，通道 tcp-3 已跳过`);
+  if (ANYTLS_PORT  && !anytlsActive)  console.warn(`警告: 端口(${ANYTLS_PORT}) 冲突或无效，通道 tcp-4 已跳过`);
 
-  // 自签证书（Hysteria2 / TUIC / AnyTLS 需要）
-  // 证书生成失败只影响这三个依赖证书的协议，不应让整个脚本崩溃退出
+  // 自签证书（TLS 通道需要）
   let certPath = '', keyPath = '';
   let certReady = false;
   if (hy2Active || tuicActive || anytlsActive) {
@@ -1189,15 +1228,15 @@ async function main() {
       keyPath  = cert.keyPath;
       certReady = true;
     } catch (e) {
-      console.error(`证书生成失败，Hysteria2/TUIC/AnyTLS 将被跳过: ${e.message}`);
+      console.error(`证书生成失败，TLS 通道将被跳过: ${e.message}`);
       certReady = false;
     }
   }
-  // 证书不可用时，强制关闭依赖证书的协议，避免后续用空路径写入畸形配置
+  // 证书不可用时，强制关闭依赖证书的通道，避免后续用空路径写入畸形配置
   if (!certReady) {
-    if (hy2Active)    console.warn('因证书不可用，Hysteria2 已跳过');
-    if (tuicActive)   console.warn('因证书不可用，TUIC 已跳过');
-    if (anytlsActive) console.warn('因证书不可用，AnyTLS 已跳过');
+    if (hy2Active)    console.warn('因证书不可用，通道 udp-1 已跳过');
+    if (tuicActive)   console.warn('因证书不可用，通道 udp-2 已跳过');
+    if (anytlsActive) console.warn('因证书不可用，通道 tcp-4 已跳过');
   }
   const hy2Final     = hy2Active && certReady;
   const tuicFinal    = tuicActive && certReady;
@@ -1205,7 +1244,7 @@ async function main() {
 
   // Hysteria2（可选，UDP）
   if (hy2Final) {
-    console.log(`启用 Hysteria2，端口 ${HY2_PORT}`);
+    console.log(`启用服务通道 [udp-1]，端口 ${HY2_PORT}`);
     inbounds.push({
       type: 'hysteria2',
       tag: 'hy2-in',
@@ -1224,7 +1263,7 @@ async function main() {
 
   // TUIC v5（可选，UDP）
   if (tuicFinal) {
-    console.log(`启用 TUIC v5，端口 ${TUIC_PORT}`);
+    console.log(`启用服务通道 [udp-2]，端口 ${TUIC_PORT}`);
     inbounds.push({
       type: 'tuic',
       tag: 'tuic-in',
@@ -1243,7 +1282,7 @@ async function main() {
 
   // VLESS Reality（可选，TCP）
   if (realityActive) {
-    console.log(`启用 VLESS Reality，端口 ${REALITY_PORT}`);
+    console.log(`启用服务通道 [tcp-1]，端口 ${REALITY_PORT}`);
 
     const realityKeyFile = fs.existsSync(`${HOME}/reality-keys.json`)
       ? `${HOME}/reality-keys.json`
@@ -1256,12 +1295,12 @@ async function main() {
         if (saved.privKey && saved.pubKey) {
           realityPrivKey = saved.privKey;
           realityPubKey  = saved.pubKey;
-          console.log('已从文件读取 Reality 密钥对');
+          console.log('已加载通道密钥对');
         } else {
           throw new Error('密钥文件字段不完整');
         }
       } catch (e) {
-        console.warn(`reality-keys.json 读取失败（${e.message}），重新生成...`);
+        console.warn(`通道密钥文件读取失败（${e.message}），重新生成...`);
         try { fs.unlinkSync(realityKeyFile); } catch {}
       }
     }
@@ -1279,12 +1318,12 @@ async function main() {
             pubKey:  realityPubKey
           }), { mode: 0o600 });
           secureFilePermissions(realityKeyFile);
-          console.log('Reality 密钥对生成并保存成功');
+          console.log('通道密钥对生成并保存成功');
         } else {
           throw new Error('密钥输出格式异常');
         }
       } catch (e) {
-        console.error('Reality 密钥生成失败:', e.message);
+        console.error('通道密钥生成失败:', e.message);
       }
     }
 
@@ -1310,14 +1349,14 @@ async function main() {
         }
       });
     } else {
-      console.warn('因 Reality 密钥生成失败，已安全跳过 Reality 协议以保障其他协议正常启动');
+      console.warn('因通道密钥生成失败，已安全跳过通道 tcp-1 以保障其他服务正常启动');
     }
   }
   const realityFinal = realityActive && !!global.REALITY_PUB_KEY;
 
   // Shadowsocks 2022（可选，TCP）
   if (ssActive) {
-    console.log(`启用 Shadowsocks 2022，端口 ${SS_PORT}`);
+    console.log(`启用服务通道 [tcp-2]，端口 ${SS_PORT}`);
     inbounds.push({
       type: 'shadowsocks',
       tag: 'ss-in',
@@ -1331,12 +1370,13 @@ async function main() {
 
   // ───── 新增：Socks5（可选，TCP） ─────
   if (s5Active) {
-    console.log(`启用 Socks5，端口 ${S5_PORT}`);
+    console.log(`启用服务通道 [tcp-3]，端口 ${S5_PORT}`);
     inbounds.push({
       type: 'socks',
       tag: 's5-in',
       listen: '::',
       listen_port: parseInt(S5_PORT),
+      network: 'tcp',
       users: [
         {
           username: UUID.substring(0, 8),
@@ -1348,7 +1388,7 @@ async function main() {
 
   // ───── 新增：AnyTLS（可选，TCP） ─────
   if (anytlsFinal) {
-    console.log(`启用 AnyTLS，端口 ${ANYTLS_PORT}`);
+    console.log(`启用服务通道 [tcp-4]，端口 ${ANYTLS_PORT}`);
     inbounds.push({
       type: 'anytls',
       tag: 'anytls-in',
@@ -1369,21 +1409,14 @@ async function main() {
     outbounds: [{ type: 'direct', tag: 'direct' }]
   };
 
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), { mode: 0o600 });
-  secureFilePermissions(CONFIG_FILE);
+  // 配置仅驻留内存并通过 stdin 管道注入，不落盘写入明文 .config.json，同时清理历史残留
+  const configJson = JSON.stringify(config);
+  try { if (fs.existsSync(CONFIG_FILE)) fs.unlinkSync(CONFIG_FILE); } catch {}
 
-  // 打印实际拿到的核心组件版本，方便排查"协议不支持"类问题
-  try {
-    const verOut = execFileSync(sbBin, ['version'], { encoding: 'utf8' });
-    console.log('核心组件版本信息:\n' + verOut.trim());
-  } catch (e) {
-    console.warn(`无法获取核心组件版本信息: ${e.message}`);
-  }
-
-  // 启动前先做一次配置校验
+  // 启动前先做一次内存配置校验
   const SB_LOG_FILE = `${CORE_DIR}/worker.log`;
   try {
-    execFileSync(sbBin, ['check', '-c', CONFIG_FILE], { encoding: 'utf8', stdio: 'pipe' });
+    execFileSync(sbBin, ['check', '-c', 'stdin'], { input: configJson, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
     console.log('核心配置校验通过');
   } catch (e) {
     const detail = (e.stdout || '') + (e.stderr || '') + e.message;
@@ -1397,14 +1430,13 @@ async function main() {
       console.error(detail.trim());
       console.error('==================================================');
       console.error(
-        '常见原因：当前核心版本过旧，不支持某个已启用的协议类型' +
-        '（例如 AnyTLS 需要核心版本 >= 1.12.0）。' +
-        '请清理缓存目录后重新运行脚本，或关闭对应协议端口变量后重试。'
+        '常见原因：当前核心版本过旧，不支持某个已启用的通道类型。' +
+        '请清理缓存目录后重新运行脚本，或关闭对应端口变量后重试。'
       );
       fs.writeFileSync(SB_LOG_FILE, `[CONFIG CHECK FAILED]\n${detail}\n`);
     }
     console.log(`详细日志已写入: ${SB_LOG_FILE}`);
-    console.log('校验未通过，跳过启动核心工作进程（Argo/HTTP订阅服务仍会继续运行）。');
+    console.log('校验未通过，跳过启动核心工作进程（HTTP 服务仍会继续运行）。');
     global.SB_START_FAILED = true;
   }
 
@@ -1418,11 +1450,11 @@ async function main() {
   if (!global.SB_START_FAILED) {
     if (!FOREGROUND_CORE) {
       superviseProcess('核心工作进程', () => {
-        const sb = launchWithLog(sbBin, ['run', '-c', CONFIG_FILE], {
+        const sb = launchWithLog(sbBin, ['run', '-c', 'stdin'], {
           argv0: os.platform() !== 'win32' ? 'node /app/worker.js' : undefined,
           detached: os.platform() !== 'win32',
           env: sbEnv
-        }, SB_LOG_FILE);
+        }, SB_LOG_FILE, configJson);
         sb.unref();
         return sb;
       });
@@ -1434,9 +1466,9 @@ async function main() {
     const ports = [V_VMESS_PORT, V_VLESS_PORT, V_TROJAN_PORT];
     const results = await Promise.all(ports.map(p => waitPortReady(p)));
     if (results.every(Boolean)) {
-      console.log('核心入站端口已就绪，接入 Argo 转发');
+      console.log('内部服务端口已就绪，接入转发网关');
     } else {
-      console.warn('部分核心入站端口未能在预期时间内就绪，仍将继续启动 Argo 转发（连接可能需要客户端重试）');
+      console.warn('部分内部服务端口未能在预期时间内就绪，仍将继续启动转发网关');
     }
   } else {
     await new Promise(r => setTimeout(r, 300));
@@ -1444,14 +1476,7 @@ async function main() {
 
   // ── Node.js WS 反向代理（Argo 三协议路径分发与 HTTP 共享）──
   if (!DISABLE_ARGO) {
-    const argoServer = http.createServer(handleHttp);
-    argoServer.on('error', (e) => {
-      console.error(`Argo 转发服务监听失败 (端口 ${ARGO_PORT}): ${e.code || ''} ${e.message}`);
-      process.exitCode = 1;
-      gracefulExit('LISTEN_ERROR');
-    });
-
-    argoServer.on('upgrade', (req, socket, head) => {
+    const handleWsUpgrade = (req, socket, head) => {
       const reqPath = req.url.split('?')[0];
       let targetPort;
       if (reqPath === WS_PATH_VMESS)       targetPort = V_VMESS_PORT;
@@ -1459,27 +1484,47 @@ async function main() {
       else if (reqPath === WS_PATH_TROJAN) targetPort = V_TROJAN_PORT;
       else { socket.destroy(); return; }
 
+      socket.setNoDelay(true);
       const proxy = net.connect(targetPort, '127.0.0.1', () => {
-        const safeHeaders = Object.entries(req.headers)
-          .filter(([k, v]) => !/[\r\n]/.test(k) && !/[\r\n]/.test(String(v)))
-          .map(([k, v]) => `${k}: ${v}`)
-          .join('\r\n');
+        proxy.setNoDelay(true);
+        const raw = req.rawHeaders || [];
+        const headerLines = [];
+        for (let i = 0; i + 1 < raw.length; i += 2) {
+          const k = raw[i], v = raw[i + 1];
+          if (!/[\r\n]/.test(k) && !/[\r\n]/.test(v)) headerLines.push(`${k}: ${v}`);
+        }
         proxy.write(
           `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n` +
-          safeHeaders +
+          headerLines.join('\r\n') +
           '\r\n\r\n'
         );
-        proxy.write(head);
+        if (head && head.length > 0) proxy.write(head);
         socket.pipe(proxy);
         proxy.pipe(socket);
       });
       proxy.on('error', () => socket.destroy());
       socket.on('error', () => proxy.destroy());
-    });
+      proxy.on('close', () => { if (!socket.destroyed) socket.destroy(); });
+      socket.on('close', () => { if (!proxy.destroyed) proxy.destroy(); });
+    };
 
-    argoServer.listen(ARGO_PORT, '127.0.0.1', () => {
-      console.log(`Argo 转发服务启动，端口 ${ARGO_PORT}`);
-    });
+    // 同时挂载到主 HTTP 端口，兼容 PaaS 原生 HTTPS 入口直连 WS，并避免 PORT === ARGO_PORT 端口冲突
+    server.on('upgrade', handleWsUpgrade);
+
+    if (ARGO_PORT === INBOUND_PORT) {
+      console.log(`内部转发服务与主 HTTP 服务共享端口 ${ARGO_PORT}`);
+    } else {
+      const argoServer = http.createServer(handleHttp);
+      argoServer.on('error', (e) => {
+        console.error(`内部转发服务监听失败 (端口 ${ARGO_PORT}): ${e.code || ''} ${e.message}`);
+        process.exitCode = 1;
+        gracefulExit('LISTEN_ERROR');
+      });
+      argoServer.on('upgrade', handleWsUpgrade);
+      argoServer.listen(ARGO_PORT, '127.0.0.1', () => {
+        console.log(`内部转发服务启动，端口 ${ARGO_PORT}`);
+      });
+    }
   }
 
   const formattedIp = (net.isIPv6 && net.isIPv6(PUBLIC_IP)) ? `[${PUBLIC_IP}]` : PUBLIC_IP;
@@ -1581,10 +1626,10 @@ async function main() {
     preferHost = await resolvePreferHost(newHost);
     links = buildNodeLinks(HOST, preferHost);
     SUB_BASE64 = writeSubContent(links);
-    console.log(`[Argo] 临时隧道域名已动态更新: ${newHost}，节点订阅已自动重构刷新。`);
+    console.log(`[边缘桥接] 出口域名已动态更新，服务配置已自动刷新。`);
   };
 
-  // ── 启动 cloudflared ───────────────────────
+  // ── 启动边缘桥接 ───────────────────────
   let HOST = 'your-domain.com';
   if (!DISABLE_ARGO) {
     try {
@@ -1594,10 +1639,10 @@ async function main() {
         HOST = argoHost || 'your-domain.com';
       }
     } catch (err) {
-      console.error(`Argo 隧道启动失败: ${err.message}`);
+      console.error(`边缘桥接启动失败: ${err.message}`);
     }
   } else {
-    console.log('Argo 隧道已禁用，跳过 cloudflared');
+    console.log('边缘桥接已禁用，跳过桥接组件');
   }
 
   // ── 启动 Komari 监控探针（可选）──────────────
@@ -1633,7 +1678,7 @@ async function main() {
             try { kmLogStream.write(d); } catch {}
             const str = d.toString().trim();
             if (str && /connected|recovery|error|fail|warn/i.test(str)) {
-              console.log(`[Komari 探针] ${str}`);
+              console.log(`[监控探针] ${str}`);
             }
           });
 
@@ -1641,7 +1686,7 @@ async function main() {
             try { kmLogStream.write(d); } catch {}
             const str = d.toString().trim();
             if (str) {
-              console.error(`[Komari 探针] ${str}`);
+              console.error(`[监控探针] ${str}`);
             }
           });
 
@@ -1655,30 +1700,34 @@ async function main() {
         if (km) {
           await new Promise((resolve) => {
             km.once('spawn', () => { komariActive = true; resolve(); });
-            km.once('error', (err) => { console.error(`[Komari 探针] 启动失败: ${err.message}`); resolve(); });
+            km.once('error', (err) => { console.error(`[监控探针] 启动失败: ${err.message}`); resolve(); });
           });
           console.log(`监控日志: ${KOMARI_LOG_FILE}`);
         }
       }
     } catch (err) {
-      console.warn(`启动 Komari 探针失败: ${err.message}`);
+      console.warn(`启动监控探针失败: ${err.message}`);
     }
   }
 
-  // ── 生成订阅链接 ───────────────────────────
-  // 在 HOST 确定后进行 CF 优选域名探活（非阻塞轻量，失败自动降级）
-  preferHost = await resolvePreferHost(HOST);
-  console.log(`[优选域名] 最终使用: ${preferHost}`);
+  // ── 生成服务配置 ───────────────────────────
+  // 仅在启用边缘桥接时进行边缘路由探活（非阻塞轻量，失败自动降级）
+  if (!DISABLE_ARGO) {
+    preferHost = await resolvePreferHost(HOST);
+    console.log(`[边缘路由] 已选择入口: ${preferHost}`);
+  }
 
   links = buildNodeLinks(HOST, preferHost);
   SUB_BASE64 = writeSubContent(links);
 
   const isPlaceholderHost = !HOST || HOST === 'your-domain.com';
-  const subDisplayUrl = (DISABLE_ARGO && PUBLIC_IP)
-    ? `http://${formattedIp}:${INBOUND_PORT}${SUB_PATH}`
-    : (!isPlaceholderHost
-      ? `https://${HOST}${SUB_PATH}`
-      : (PUBLIC_IP ? `http://${formattedIp}:${INBOUND_PORT}${SUB_PATH}` : `http://127.0.0.1:${INBOUND_PORT}${SUB_PATH}`));
+  const subDisplayUrl = FOREGROUND_CORE
+    ? '单进程模式已关闭 HTTP 订阅端口，请直接使用上方 Base64 或节点链接'
+    : ((DISABLE_ARGO && PUBLIC_IP)
+      ? `http://${formattedIp}:${INBOUND_PORT}${SUB_PATH}`
+      : (!isPlaceholderHost
+        ? `https://${HOST}${SUB_PATH}`
+        : (PUBLIC_IP ? `http://${formattedIp}:${INBOUND_PORT}${SUB_PATH}` : `http://127.0.0.1:${INBOUND_PORT}${SUB_PATH}`)));
 
   // ── Telegram Bot 配置推送 ──────────────────
   if (TG_BOT_TOKEN && TG_CHAT_ID) {
@@ -1747,7 +1796,7 @@ async function main() {
     console.log(`运行环境: ${detectOS()}-${detectArch()}`);
     console.log('========================================');
 
-    if (LOG_CLEAR_MINUTES > 0) {
+    if (LOG_CLEAR_MINUTES > 0 && !FOREGROUND_CORE) {
       console.log(`💡 初始启动日志将在 ${LOG_CLEAR_MINUTES} 分钟后自动清空，临时缓存文件将按策略释放...`);
       scheduleSubFileCleanup(LOG_CLEAR_MINUTES * 60);
       setTimeout(() => {
@@ -1798,11 +1847,18 @@ async function main() {
       try { if (fs.existsSync(lf)) fs.unlinkSync(lf); } catch {}
     }
 
-    const core = spawn(sbBin, ['run', '-c', CONFIG_FILE], {
+    // 显式关闭前置 HTTP 监听，释放端口资源
+    try { server.close(); } catch {}
+
+    const core = spawn(sbBin, ['run', '-c', 'stdin'], {
       argv0: os.platform() !== 'win32' ? 'node /app/worker.js' : undefined,
-      stdio: 'inherit',
+      stdio: ['pipe', 'inherit', 'inherit'],
       env: sbEnv
     });
+    if (core.stdin) {
+      core.stdin.on('error', () => {});
+      core.stdin.end(configJson);
+    }
     trackedProcesses.push(core);
     core.on('error', (e) => {
       console.error(`核心进程启动失败: ${e.message}`);

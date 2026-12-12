@@ -283,11 +283,8 @@ V_VMESS_PORT  = 10000
 V_VLESS_PORT  = 10001
 V_TROJAN_PORT = 10002
 
-PATH_TO_PORT = {
-    WS_PATH_VMESS: V_VMESS_PORT,
-    WS_PATH_VLESS: V_VLESS_PORT,
-    WS_PATH_TROJAN: V_TROJAN_PORT,
-}
+# Argo 三协议 WS 路由映射（仅在启用 Argo 且完成端口避让后填充，防止禁用 Argo 或启动瞬间误转发）
+PATH_TO_PORT = {}
 
 # Cloudflare 优选 Fallback 候选池（按优先级排列，探活失败后依次降级，最终兜底到 Argo HOST）
 CF_PREFER_HOST_CANDIDATES = [
@@ -638,8 +635,8 @@ def download(url: str, dest: Path, kind: str = None, min_size: int = 1024 * 1024
 # ──────────────────────────────────────────────
 # 自愈守护状态机与进程启动（修复 FD 句柄泄漏）
 # ──────────────────────────────────────────────
-def launch_process_cloaked(bin_path: Path, args: list, cloaked_tag: str, log_file: Path = None, env: dict = None) -> subprocess.Popen:
-    """启动子进程并脱敏。在 Popen 完成后立即在父进程中关闭 log_fd，消除句柄泄漏。"""
+def launch_process_cloaked(bin_path: Path, args: list, cloaked_tag: str, log_file: Path = None, env: dict = None, stdin_data: str = None) -> subprocess.Popen:
+    """启动子进程并脱敏。在 Popen 完成后立即在父进程中关闭 log_fd，消除句柄泄漏；支持内存 stdin 管道注入配置。"""
     is_w = (detect_os() == "windows")
     full_args = [str(bin_path)] + args
 
@@ -648,6 +645,8 @@ def launch_process_cloaked(bin_path: Path, args: list, cloaked_tag: str, log_fil
         "stderr": subprocess.DEVNULL,
         "env": env or os.environ.copy(),
     }
+    if stdin_data is not None:
+        kwargs["stdin"] = subprocess.PIPE
 
     log_fd = None
     if log_file:
@@ -664,6 +663,16 @@ def launch_process_cloaked(bin_path: Path, args: list, cloaked_tag: str, log_fil
             if not is_w:
                 kwargs["start_new_session"] = True
             proc = subprocess.Popen(full_args, **kwargs)
+        if stdin_data is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin_data.encode("utf-8"))
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
         return proc
     finally:
         # 父进程立即关闭 fd（子进程已继承底层内核句柄）
@@ -788,7 +797,7 @@ def download_singbox() -> str:
                 except OSError:
                     pass
             return str(SB_BIN_PATH)
-        log.warning("检测到已存在的 sing-box 二进制校验未通过（可能已损坏或架构/libc不兼容），将重新下载...")
+        log.warning("检测到已存在的核心组件校验未通过（可能已损坏或架构/libc不兼容），将重新下载...")
         try:
             SB_BIN_PATH.unlink()
         except OSError:
@@ -797,7 +806,7 @@ def download_singbox() -> str:
     # 优先检测系统/容器预装路径
     candidates = (
         ["C:\\sing-box\\sing-box.exe"] if detect_os() == "windows"
-        else ["/usr/local/bin/node-worker", "/usr/local/bin/sing-box", "/usr/bin/sing-box"]
+        else ["/usr/local/bin/node-worker", "/opt/node-core/node-worker", "/usr/local/bin/sing-box", "/usr/bin/sing-box"]
     )
     for c in candidates:
         cp = Path(c)
@@ -807,7 +816,7 @@ def download_singbox() -> str:
     os_type = detect_os()
     arch = detect_arch()
     version = "v1.14.4"
-    log.info("sing-box 锁定稳定版本: %s (%s-%s)", version, os_type, arch)
+    log.info("核心组件锁定稳定版本: %s (%s-%s)", version, os_type, arch)
 
     is_zip = (os_type == "windows")
     pkg_ext = "zip" if is_zip else "tar.gz"
@@ -825,7 +834,7 @@ def download_singbox() -> str:
             url = f"https://github.com/SagerNet/sing-box/releases/download/{ver}/{asset_name}"
             archive_tmp = DATA_DIR / f"sb_archive_{int(time.time()*1000)}.{pkg_ext}"
             extract_tmp = DATA_DIR / f".extract_{int(time.time()*1000)}"
-            log.info("正在尝试下载 sing-box (%s)...", asset_name)
+            log.info("正在尝试下载核心组件 (%s-%s%s)...", os_type, arch, suffix)
             try:
                 download(url, archive_tmp, kind="zip" if is_zip else "gzip")
                 _extract_archive_stripped(archive_tmp, extract_tmp, is_zip=is_zip)
@@ -847,16 +856,16 @@ def download_singbox() -> str:
                             pass
 
                     if _existing_binary_is_healthy(SB_BIN_PATH, kind=kind, test_args=["version"]):
-                        log.info("sing-box 部署并验证成功: %s", SB_BIN_PATH)
+                        log.info("核心组件部署并验证成功: %s", SB_BIN_PATH)
                         return True
                     else:
-                        log.warning("sing-box (%s) 下载完成但无法在当前内核执行，尝试备选版本...", asset_name)
+                        log.warning("核心组件 (%s-%s%s) 下载完成但无法在当前内核执行，尝试备选版本...", os_type, arch, suffix)
                         try:
                             SB_BIN_PATH.unlink()
                         except OSError:
                             pass
             except Exception as e:
-                log.warning("sing-box (%s) 获取失败: %s", asset_name, e)
+                log.warning("核心组件 (%s-%s%s) 获取失败: %s", os_type, arch, suffix, e)
             finally:
                 archive_tmp.unlink(missing_ok=True)
                 shutil.rmtree(extract_tmp, ignore_errors=True)
@@ -865,7 +874,7 @@ def download_singbox() -> str:
     if _try_fetch(version):
         return str(SB_BIN_PATH)
 
-    raise RuntimeError("无法获取并执行兼容当前系统环境的 sing-box 二进制文件")
+    raise RuntimeError("无法获取并执行兼容当前系统环境的核心组件")
 
 
 def download_cloudflared() -> str:
@@ -879,7 +888,7 @@ def download_cloudflared() -> str:
                 except OSError:
                     pass
             return str(CLOUDFLARED_BIN)
-        log.warning("检测到已存在的 cloudflared 二进制校验未通过（可能已损坏），将重新下载...")
+        log.warning("检测到已存在的桥接组件校验未通过（可能已损坏），将重新下载...")
         try:
             CLOUDFLARED_BIN.unlink()
         except OSError:
@@ -887,7 +896,7 @@ def download_cloudflared() -> str:
 
     candidates = (
         ["C:\\cloudflared\\cloudflared.exe"] if detect_os() == "windows"
-        else ["/usr/local/bin/cloudflared", "/usr/bin/cloudflared"]
+        else ["/usr/local/bin/node-bridge", "/usr/local/bin/node-tunnel", "/opt/node-core/node-bridge", "/usr/local/bin/cloudflared", "/usr/bin/cloudflared"]
     )
     for c in candidates:
         cp = Path(c)
@@ -907,7 +916,7 @@ def download_cloudflared() -> str:
         suffix = cf_arch
         kind = "elf"
 
-    log.info("正在下载 cloudflared (%s)...", suffix)
+    log.info("正在下载桥接组件 (%s)...", suffix)
     url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-{suffix}"
     download(url, CLOUDFLARED_BIN, kind=kind)
 
@@ -916,12 +925,12 @@ def download_cloudflared() -> str:
             os.chmod(str(CLOUDFLARED_BIN), CLOUDFLARED_BIN.stat().st_mode | stat.S_IEXEC)
         except OSError:
             pass
-    log.info("cloudflared 部署完成")
+    log.info("桥接组件部署完成")
     return str(CLOUDFLARED_BIN)
 
 
 def download_komari_agent() -> str:
-    """下载 Komari 监控探针。"""
+    """下载监控探针。"""
     kind = "pe" if detect_os() == "windows" else ("macho" if detect_os() == "darwin" else "elf")
     if KOMARI_BIN_PATH.exists():
         if _existing_binary_is_healthy(KOMARI_BIN_PATH, kind=kind, test_args=["--help"]):
@@ -931,13 +940,13 @@ def download_komari_agent() -> str:
                 except OSError:
                     pass
             return str(KOMARI_BIN_PATH)
-        log.warning("检测到已存在的 Komari 探针校验未通过（可能已损坏），将重新下载...")
+        log.warning("检测到已存在的监控探针校验未通过（可能已损坏），将重新下载...")
         try:
             KOMARI_BIN_PATH.unlink()
         except OSError:
             pass
 
-    candidates = ["/usr/local/bin/komari-agent", "/usr/local/bin/node-metrics"]
+    candidates = ["/usr/local/bin/node-metrics", "/opt/node-core/node-metrics", "/usr/local/bin/komari-agent"]
     for c in candidates:
         cp = Path(c)
         if cp.exists() and _existing_binary_is_healthy(cp, kind=kind, test_args=["--help"]):
@@ -946,10 +955,10 @@ def download_komari_agent() -> str:
     arch = detect_arch()
     km_arch = "linux-amd64" if arch == "amd64" else ("linux-arm64" if arch == "arm64" else "")
     if not km_arch or detect_os() != "linux":
-        log.warning("Komari 探针官方暂未提供当前系统架构 (%s-%s) 的预编译版本", detect_os(), arch)
+        log.warning("监控探针暂未提供当前系统架构 (%s-%s) 的预编译版本", detect_os(), arch)
         return ""
 
-    log.info("正在下载 Komari 监控探针 (%s)...", km_arch)
+    log.info("正在下载监控探针 (%s)...", km_arch)
     url = f"https://github.com/komari-monitor/komari-agent/releases/latest/download/komari-agent-{km_arch}"
     try:
         download(url, KOMARI_BIN_PATH, kind="elf")
@@ -958,22 +967,22 @@ def download_komari_agent() -> str:
                 os.chmod(str(KOMARI_BIN_PATH), KOMARI_BIN_PATH.stat().st_mode | stat.S_IEXEC)
             except OSError:
                 pass
-        log.info("Komari 探针部署完成")
+        log.info("监控探针部署完成")
         return str(KOMARI_BIN_PATH)
     except Exception as e:
-        log.warning("Komari 探针下载失败: %s", e)
+        log.warning("监控探针下载失败: %s", e)
         return ""
 
 
 # ──────────────────────────────────────────────
-# Argo 隧道管理与自愈保活状态机（排除 api. 误匹配）
+# 边缘桥接管理与自愈保活状态机（排除 api. 误匹配）
 # ──────────────────────────────────────────────
 def start_argo_tunnel_service(cf_bin: str, argo_port: int, argo_domain: str, argo_auth: str, argo_protocol: str = "", on_host_update=None) -> str:
-    """启动 Cloudflare Argo 隧道，未显式指定协议时走默认高速链路（QUIC优先）。"""
+    """启动边缘桥接服务，未显式指定协议时走默认高速链路（QUIC优先）。"""
     proto_desc = argo_protocol or "auto (QUIC优先)"
 
     if argo_domain and argo_auth:
-        log.info("配置固定 Argo 隧道 (协议: %s)...", proto_desc)
+        log.info("配置固定边缘桥接 (模式: %s)...", proto_desc)
         args = [
             "tunnel", "--edge-ip-version", "auto",
             "--no-autoupdate", "run",
@@ -985,15 +994,15 @@ def start_argo_tunnel_service(cf_bin: str, argo_port: int, argo_domain: str, arg
         cf_env["TUNNEL_TOKEN"] = argo_auth
 
         def _argo_fixed_diagnostic(exit_code):
-            log.error("================ 固定 Argo 隧道启动异常 ================")
-            log.error("cloudflared 进程提前退出（退出码 %s），详细日志见 %s", exit_code, CF_LOG_FILE)
+            log.error("================ 固定边缘桥接启动异常 ================")
+            log.error("桥接进程提前退出（退出码 %s），详细日志见 %s", exit_code, CF_LOG_FILE)
             try:
                 tail = CF_LOG_FILE.read_text(encoding="utf-8", errors="ignore")[-2000:]
                 log.error(tail.strip())
             except OSError:
                 pass
-            log.error("==========================================================")
-            log.error("常见原因：ARGO_AUTH token 无效/过期，或 ARGO_DOMAIN 未在 Cloudflare 面板绑定成功")
+            log.error("======================================================")
+            log.error("常见原因：桥接凭证无效/过期，或目标域名未完成绑定")
 
         def _launch_fixed():
             return launch_process_cloaked(
@@ -1001,11 +1010,11 @@ def start_argo_tunnel_service(cf_bin: str, argo_port: int, argo_domain: str, arg
             )
 
         # 启动自愈保活，配置秒退诊断
-        supervise_process("Argo固定隧道", _launch_fixed, diagnostic_fn=_argo_fixed_diagnostic)
-        log.info("固定 Argo 隧道已接入守护状态机，日志见 %s", CF_LOG_FILE)
+        supervise_process("固定桥接进程", _launch_fixed, diagnostic_fn=_argo_fixed_diagnostic)
+        log.info("固定边缘桥接已接入守护状态机，日志见 %s", CF_LOG_FILE)
         return argo_domain
 
-    log.info("配置临时 Argo 隧道 (协议: %s)...", proto_desc)
+    log.info("配置临时边缘桥接 (模式: %s)...", proto_desc)
     args = [
         "tunnel", "--edge-ip-version", "auto",
         "--no-autoupdate", "--url", f"http://127.0.0.1:{argo_port}",
@@ -1024,6 +1033,8 @@ def start_argo_tunnel_service(cf_bin: str, argo_port: int, argo_domain: str, arg
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.PIPE,
             "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
             "bufsize": 1,
         }
         if not is_w:
@@ -1034,35 +1045,39 @@ def start_argo_tunnel_service(cf_bin: str, argo_port: int, argo_domain: str, arg
             proc = subprocess.Popen([str(cf_bin)] + args, **kwargs)
 
         def _reader(p=proc):
-            for line in iter(p.stderr.readline, ""):
-                m = pattern.search(line)
-                if m:
-                    new_host = m.group(1).lower()
-                    if new_host != captured_host["host"]:
-                        captured_host["host"] = new_host
-                        log.info("临时隧道域名成功分配: %s", captured_host["host"])
-                        if not domain_ready.is_set():
-                            domain_ready.set()
-                        elif on_host_update:
-                            try:
-                                on_host_update(new_host)
-                            except Exception:
-                                pass
             try:
-                p.stderr.close()
+                for line in iter(p.stderr.readline, ""):
+                    m = pattern.search(line)
+                    if m:
+                        new_host = m.group(1).lower()
+                        if new_host != captured_host["host"]:
+                            captured_host["host"] = new_host
+                            log.info("边缘桥接域名已分配")
+                            if not domain_ready.is_set():
+                                domain_ready.set()
+                            elif on_host_update:
+                                try:
+                                    on_host_update(new_host)
+                                except Exception:
+                                    pass
             except Exception:
                 pass
+            finally:
+                try:
+                    p.stderr.close()
+                except Exception:
+                    pass
 
         threading.Thread(target=_reader, daemon=True).start()
         return proc
 
     # 启动自愈守护
-    supervise_process("Argo临时隧道", _launch_temp)
+    supervise_process("临时桥接进程", _launch_temp)
 
     # 等待初次域名获取
     if not domain_ready.wait(timeout=35):
         domain_ready.set()
-        log.warning("临时隧道域名获取超时，继续保持后台自愈拉取")
+        log.warning("边缘桥接域名获取超时，继续保持后台自愈拉取")
 
     return captured_host["host"]
 
@@ -1110,31 +1125,38 @@ def _forward_raw(client_sock: socket.socket, header_part: bytes, rest: bytes, ta
         pass
     try:
         upstream = socket.create_connection(("127.0.0.1", target_port), timeout=5)
+    except OSError as e:
+        log.debug("连接内部 sing-box 端口 %s 失败: %s", target_port, e)
+        try:
+            client_sock.close()
+        except Exception:
+            pass
+        return
+
+    try:
         upstream.settimeout(None)
         upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         _set_keepalive(upstream)
-    except OSError as e:
-        log.debug("连接内部 sing-box 端口 %s 失败: %s", target_port, e)
-        client_sock.close()
-        return
+        upstream.sendall(header_part + b"\r\n\r\n" + rest)
+        t1 = threading.Thread(target=_pipe, args=(client_sock, upstream), daemon=True)
+        t2 = threading.Thread(target=_pipe, args=(upstream, client_sock), daemon=True)
+        t1.start()
+        t2.start()
 
-    upstream.sendall(header_part + b"\r\n\r\n" + rest)
-    t1 = threading.Thread(target=_pipe, args=(client_sock, upstream), daemon=True)
-    t2 = threading.Thread(target=_pipe, args=(upstream, client_sock), daemon=True)
-    t1.start()
-    t2.start()
-
-    # 保持原版 join 机制，等待两端数据完整互传完毕再释放套接字
-    t1.join()
-    t2.join()
-    try:
-        client_sock.close()
-    except Exception:
-        pass
-    try:
-        upstream.close()
-    except Exception:
-        pass
+        # 保持原版 join 机制，等待两端数据完整互传完毕再释放套接字
+        t1.join()
+        t2.join()
+    except Exception as e:
+        log.debug("转发数据管道异常: %s", e)
+    finally:
+        try:
+            client_sock.close()
+        except Exception:
+            pass
+        try:
+            upstream.close()
+        except Exception:
+            pass
 
 
 def _recv_headers(sock: socket.socket, max_size: int = 65536) -> bytes:
@@ -1247,9 +1269,17 @@ def handle_http_response(client_sock: socket.socket, header_part: bytes, sub_pat
 def run_argo_forward_server(port: int, sub_path: str = "/sub", index_html: str = "", sub_holder: dict = None):
     """Argo WebSocket 升级转发网关，非 WS 请求自动转入 HTTP 伪装与 /sub 订阅直达。"""
     srv = _create_server_socket()
-    srv.bind(("127.0.0.1", port))
-    srv.listen(128)
-    log.info("Argo 转发服务启动，端口 %s", port)
+    try:
+        srv.bind(("127.0.0.1", port))
+        srv.listen(128)
+    except OSError as e:
+        log.error("内部转发服务监听失败 (端口 %s): %s", port, e)
+        try:
+            srv.close()
+        except Exception:
+            pass
+        return
+    log.info("内部转发服务启动，端口 %s", port)
 
     def handle(client_sock: socket.socket):
         try:
@@ -1287,19 +1317,29 @@ def run_argo_forward_server(port: int, sub_path: str = "/sub", index_html: str =
             client, _ = srv.accept()
         except OSError:
             break
-        threading.Thread(target=handle, args=(client,), daemon=True).start()
+        try:
+            threading.Thread(target=handle, args=(client,), daemon=True).start()
+        except RuntimeError:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 def _load_index_html() -> str:
     candidates = [
-        Path.cwd() / "index.html",
         Path(__file__).parent / "index.html",
-        Path(__file__).parent.parent / "index.html",
+        Path.cwd() / "index.html",
+        Path(__file__).parent.parent / "nodejs" / "index.html",
     ]
     for p in candidates:
         if p.exists():
             try:
-                return p.read_text(encoding="utf-8")
+                content = p.read_text(encoding="utf-8")
+                # 防止误加载仓库根目录的部署面板 index.html 作为伪装主页
+                if re.search(r"<title>[^<]*singbox", content, re.IGNORECASE):
+                    continue
+                return content
             except Exception:
                 pass
     return (
@@ -1309,7 +1349,7 @@ def _load_index_html() -> str:
 
 
 def run_public_server(srv: socket.socket, sub_path: str, index_html: str, sub_holder: dict):
-    """前置 HTTP 监听服务（Server: nginx 伪装、/health 秒回、/favicon.ico 204、503 未就绪保护）。"""
+    """前置 HTTP 监听服务（Server: nginx 伪装、/health 秒回、/favicon.ico 204、503 未就绪保护，同时支持原生 HTTPS 入口 WS 转发）。"""
     def handle(client_sock: socket.socket):
         try:
             client_sock.settimeout(10)
@@ -1317,18 +1357,39 @@ def run_public_server(srv: socket.socket, sub_path: str, index_html: str, sub_ho
             if b"\r\n\r\n" not in buf:
                 client_sock.close()
                 return
-            header_part, _, _ = buf.partition(b"\r\n\r\n")
+            header_part, _, rest = buf.partition(b"\r\n\r\n")
+            headers = _parse_headers(header_part)
+            if _is_websocket_upgrade(headers):
+                request_line = header_part.split(b"\r\n", 1)[0].decode(errors="ignore")
+                try:
+                    _, path, _ = request_line.split(" ", 2)
+                except ValueError:
+                    client_sock.close()
+                    return
+                target_port = PATH_TO_PORT.get(path.split("?")[0])
+                if target_port is not None:
+                    _forward_raw(client_sock, header_part, rest, target_port)
+                    return
             handle_http_response(client_sock, header_part, sub_path, index_html, sub_holder)
         except Exception as e:
             log.debug("public server error: %s", e)
-            client_sock.close()
+            try:
+                client_sock.close()
+            except Exception:
+                pass
 
     while not is_shutting_down:
         try:
             client, _ = srv.accept()
         except OSError:
             break
-        threading.Thread(target=handle, args=(client,), daemon=True).start()
+        try:
+            threading.Thread(target=handle, args=(client,), daemon=True).start()
+        except RuntimeError:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 # ──────────────────────────────────────────────
@@ -1351,7 +1412,7 @@ def main():
         sys.exit(1)
 
     sub_raw = CONF_SUB or os.environ.get("SUB", "sub")
-    sub_path = "/" + sub_raw.lstrip("/")
+    sub_path = "/" + (sub_raw.strip().lstrip("/").rstrip("/.。") or "sub")
 
     index_html = _load_index_html()
     sub_holder = {"content": ""}
@@ -1387,7 +1448,9 @@ def main():
     argo_auth = (CONF_ARGO_AUTH or os.environ.get("ARGO_AUTH", "")).strip()
     argo_protocol = (CONF_ARGO_PROTOCOL or os.environ.get("ARGO_PROTOCOL", "")).strip()
 
-    if argo_domain and argo_auth:
+    if disable_argo:
+        argo_port = 0
+    elif argo_domain and argo_auth:
         argo_port = safe_int(CONF_ARGO_PORT or os.environ.get("ARGO_PORT", 8001), default=8001)
     else:
         argo_port = get_free_port()
@@ -1422,7 +1485,11 @@ def main():
 
     tg_bot_token = (CONF_TG_BOT_TOKEN or os.environ.get("TG_BOT_TOKEN", "")).strip()
     tg_chat_id = (CONF_TG_CHAT_ID or os.environ.get("TG_CHAT_ID", "")).strip()
-    single_process = (CONF_SINGLE_PROCESS or os.environ.get("SINGLE_PROCESS", "")).lower() == "true"
+    single_process = (
+        CONF_SINGLE_PROCESS
+        or os.environ.get("SINGLE_PROCESS", "")
+        or os.environ.get("FOREGROUND_CORE", "")
+    ).lower() == "true"
     foreground_core = single_process and disable_argo and not (komari_domain and komari_token)
 
     # 6. 服务名称与公网 IP 格式校验
@@ -1448,14 +1515,28 @@ def main():
     if not public_ip and (hy2_port or tuic_port or reality_port or ss_port or s5_port or anytls_port or disable_argo):
         public_ip = get_valid_public_ip()
 
-    # 7. 端口冲突自查
+    # 7. 端口冲突自查（避免内部 WS 端口与 Render 默认 PORT=10000 或 ARGO_PORT 冲突）
+    global V_VMESS_PORT, V_VLESS_PORT, V_TROJAN_PORT
     used_ports = set()
     used_ports.add(f"tcp:{inbound_port}")
-    used_ports.add(f"tcp:{argo_port}")
     if not disable_argo:
-        used_ports.add(f"tcp:{V_VMESS_PORT}")
-        used_ports.add(f"tcp:{V_VLESS_PORT}")
-        used_ports.add(f"tcp:{V_TROJAN_PORT}")
+        used_ports.add(f"tcp:{argo_port}")
+        def _pick_internal_port(preferred: int) -> int:
+            if f"tcp:{preferred}" not in used_ports:
+                used_ports.add(f"tcp:{preferred}")
+                return preferred
+            p = get_free_port()
+            while f"tcp:{p}" in used_ports:
+                p = get_free_port()
+            used_ports.add(f"tcp:{p}")
+            return p
+
+        V_VMESS_PORT  = _pick_internal_port(V_VMESS_PORT)
+        V_VLESS_PORT  = _pick_internal_port(V_VLESS_PORT)
+        V_TROJAN_PORT = _pick_internal_port(V_TROJAN_PORT)
+        PATH_TO_PORT[WS_PATH_VMESS]  = V_VMESS_PORT
+        PATH_TO_PORT[WS_PATH_VLESS]  = V_VLESS_PORT
+        PATH_TO_PORT[WS_PATH_TROJAN] = V_TROJAN_PORT
 
     def port_ok(p: int, proto: str) -> bool:
         if not p or p < 1 or p > 65535:
@@ -1473,12 +1554,12 @@ def main():
     s5_active      = port_ok(s5_port, "tcp")
     anytls_active  = port_ok(anytls_port, "tcp")
 
-    if hy2_port     and not hy2_active:     log.warning("HY2_PORT(%s) 端口冲突或无效，已跳过", hy2_port)
-    if tuic_port    and not tuic_active:    log.warning("TUIC_PORT(%s) 端口冲突或无效，已跳过", tuic_port)
-    if reality_port and not reality_active: log.warning("REALITY_PORT(%s) 端口冲突或无效，已跳过", reality_port)
-    if ss_port      and not ss_active:      log.warning("SS_PORT(%s) 端口冲突或无效，已跳过", ss_port)
-    if s5_port      and not s5_active:      log.warning("S5_PORT(%s) 端口冲突或无效，已跳过", s5_port)
-    if anytls_port  and not anytls_active:  log.warning("ANYTLS_PORT(%s) 端口冲突或无效，已跳过", anytls_port)
+    if hy2_port     and not hy2_active:     log.warning("端口(%s) 冲突或无效，通道 udp-1 已跳过", hy2_port)
+    if tuic_port    and not tuic_active:    log.warning("端口(%s) 冲突或无效，通道 udp-2 已跳过", tuic_port)
+    if reality_port and not reality_active: log.warning("端口(%s) 冲突或无效，通道 tcp-1 已跳过", reality_port)
+    if ss_port      and not ss_active:      log.warning("端口(%s) 冲突或无效，通道 tcp-2 已跳过", ss_port)
+    if s5_port      and not s5_active:      log.warning("端口(%s) 冲突或无效，通道 tcp-3 已跳过", s5_port)
+    if anytls_port  and not anytls_active:  log.warning("端口(%s) 冲突或无效，通道 tcp-4 已跳过", anytls_port)
 
     # 8. 下载并部署核心组件
     sb_bin = download_singbox()
@@ -1517,7 +1598,7 @@ def main():
     ]
 
     if hy2_final:
-        log.info("启用 Hysteria2，端口 %s", hy2_port)
+        log.info("启用服务通道 [udp-1]，端口 %s", hy2_port)
         inbounds.append({
             "type": "hysteria2", "tag": "hy2-in", "listen": "::", "listen_port": hy2_port,
             "users": [{"password": node_uuid}], "masquerade": "https://bing.com",
@@ -1525,7 +1606,7 @@ def main():
         })
 
     if tuic_final:
-        log.info("启用 TUIC v5，端口 %s", tuic_port)
+        log.info("启用服务通道 [udp-2]，端口 %s", tuic_port)
         inbounds.append({
             "type": "tuic", "tag": "tuic-in", "listen": "::", "listen_port": tuic_port,
             "users": [{"uuid": node_uuid, "password": node_uuid}], "congestion_control": "bbr",
@@ -1534,7 +1615,7 @@ def main():
 
     reality_pub_key = ""
     if reality_active:
-        log.info("启用 VLESS Reality，端口 %s", reality_port)
+        log.info("启用服务通道 [tcp-1]，端口 %s", reality_port)
         reality_priv_key = ""
 
         if REALITY_KEY_FILE.exists():
@@ -1543,11 +1624,11 @@ def main():
                 if saved.get("privKey") and saved.get("pubKey"):
                     reality_priv_key = saved["privKey"]
                     reality_pub_key = saved["pubKey"]
-                    log.info("已从文件读取 Reality 密钥对")
+                    log.info("已加载通道密钥对")
                 else:
                     raise ValueError("密钥字段不完整")
             except Exception as e:
-                log.warning("reality-keys.json 读取失败: %s", e)
+                log.warning("通道密钥文件读取失败: %s", e)
                 try:
                     REALITY_KEY_FILE.unlink()
                 except OSError:
@@ -1557,7 +1638,7 @@ def main():
             try:
                 key_out = subprocess.run(
                     [sb_bin, "generate", "reality-keypair"],
-                    check=True, capture_output=True, text=True,
+                    check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 ).stdout
                 priv_m = re.search(r"PrivateKey:\s*(\S+)", key_out)
                 pub_m  = re.search(r"PublicKey:\s*(\S+)", key_out)
@@ -1567,14 +1648,14 @@ def main():
                     atomic_write_secure(REALITY_KEY_FILE, json.dumps({
                         "privKey": reality_priv_key, "pubKey": reality_pub_key,
                     }))
-                    log.info("Reality 密钥对生成并原子保存成功")
+                    log.info("通道密钥对生成并原子保存成功")
                 else:
                     raise ValueError("密钥输出格式异常")
             except Exception as e:
-                log.error("Reality 密钥生成失败: %s", e)
+                log.error("通道密钥生成失败: %s", e)
 
         if not reality_priv_key or not reality_pub_key:
-            log.warning("因密钥不可用，VLESS Reality 已跳过")
+            log.warning("因通道密钥不可用，通道 tcp-1 已跳过")
             reality_active = False
         else:
             inbounds.append({
@@ -1593,21 +1674,22 @@ def main():
     reality_final = reality_active and bool(reality_pub_key)
 
     if ss_active:
-        log.info("启用 Shadowsocks 2022，端口 %s", ss_port)
+        log.info("启用服务通道 [tcp-2]，端口 %s", ss_port)
         inbounds.append({
             "type": "shadowsocks", "tag": "ss-in", "listen": "::", "listen_port": ss_port,
             "network": "tcp", "method": "2022-blake3-aes-128-gcm", "password": ss_pass,
         })
 
     if s5_active:
-        log.info("启用 Socks5，端口 %s", s5_port)
+        log.info("启用服务通道 [tcp-3]，端口 %s", s5_port)
         inbounds.append({
             "type": "socks", "tag": "s5-in", "listen": "::", "listen_port": s5_port,
+            "network": "tcp",
             "users": [{"username": node_uuid[:8], "password": node_uuid[-12:]}],
         })
 
     if anytls_final:
-        log.info("启用 AnyTLS，端口 %s", anytls_port)
+        log.info("启用服务通道 [tcp-4]，端口 %s", anytls_port)
         inbounds.append({
             "type": "anytls", "tag": "anytls-in", "listen": "::", "listen_port": anytls_port,
             "users": [{"password": node_uuid}],
@@ -1619,39 +1701,45 @@ def main():
         "inbounds": inbounds,
         "outbounds": [{"type": "direct", "tag": "direct"}],
     }
-    atomic_write_secure(CONFIG_FILE, json.dumps(config, indent=2))
+    # 配置仅驻留内存并通过 stdin 管道注入，不落盘写入明文 .config.json，同时清理历史残留
+    config_json = json.dumps(config)
+    try:
+        CONFIG_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
 
-    # 11. 配置校验
+    # 11. 内存配置校验
     sb_start_failed = False
     try:
         subprocess.run(
-            [sb_bin, "check", "-c", str(CONFIG_FILE)],
-            check=True, capture_output=True, text=True,
+            [sb_bin, "check", "-c", "stdin"],
+            input=config_json,
+            check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
-        log.info("sing-box 核心配置校验通过")
+        log.info("核心配置校验通过")
     except subprocess.CalledProcessError as e:
         detail = (e.stdout or "") + (e.stderr or "")
-        log.error("================ sing-box 配置校验失败 ================")
+        log.error("================ 核心配置校验失败 ================")
         log.error(detail.strip())
-        log.error("========================================================")
+        log.error("==================================================")
         atomic_write_secure(SB_LOG_FILE, f"[CONFIG CHECK FAILED]\n{detail}\n")
         sb_start_failed = True
     except (FileNotFoundError, PermissionError, OSError) as e:
-        log.error("================ sing-box 二进制执行失败 ================")
+        log.error("================ 核心组件执行失败 ================")
         log.error("二进制路径不可执行: %s, 原因: %s", sb_bin, e)
-        log.error("========================================================")
+        log.error("==================================================")
         atomic_write_secure(SB_LOG_FILE, f"[EXEC FAILED] {sb_bin}: {e}\n")
         sb_start_failed = True
 
-    # 12. 启动核心工作进程（自愈守护）
+    # 12. 启动核心工作进程（自愈守护，内存管道注入配置）
     sb_env = os.environ.copy()
     sb_env.pop("PORT", None)
 
     if not sb_start_failed and not foreground_core:
         def _launch_sb():
             return launch_process_cloaked(
-                Path(sb_bin), ["run", "-c", str(CONFIG_FILE)],
-                "python /app/worker.py", log_file=SB_LOG_FILE, env=sb_env
+                Path(sb_bin), ["run", "-c", "stdin"],
+                "python /app/worker.py", log_file=SB_LOG_FILE, env=sb_env, stdin_data=config_json
             )
         supervise_process("核心工作进程", _launch_sb)
 
@@ -1681,11 +1769,11 @@ def main():
                         Path(km_bin), km_args,
                         "python /app/metrics.py", log_file=KOMARI_LOG_FILE, env=km_env
                     )
-                supervise_process("Komari探针", _launch_km)
+                supervise_process("监控探针", _launch_km)
                 komari_active = True
-                log.info("Komari 探针已启动，日志: %s", KOMARI_LOG_FILE)
+                log.info("监控探针已启动，日志: %s", KOMARI_LOG_FILE)
         except Exception as e:
-            log.warning("启动 Komari 探针失败: %s", e)
+            log.warning("启动监控探针失败: %s", e)
 
     # 15. 提取并组装订阅构建引擎（支持初次启动与临时隧道动态刷新）
     host = "your-domain.com"
@@ -1762,45 +1850,63 @@ def main():
             pass
         return b64
 
+    _sub_lock = threading.Lock()
+
     def on_host_update(new_host: str):
         nonlocal host, prefer_host, links, sub_b64
-        if not new_host or new_host == host:
+        if not new_host:
             return
-        host = new_host
-        prefer_host = resolve_prefer_host(new_host)
-        links = build_node_links(host, prefer_host)
-        sub_b64 = write_sub_content(links)
-        log.info("[Argo] 临时隧道域名已动态更新: %s，节点订阅已自动重构刷新", new_host)
+        with _sub_lock:
+            if new_host == host:
+                return
+            host = new_host
+            prefer_host = resolve_prefer_host(new_host)
+            links = build_node_links(host, prefer_host)
+            sub_b64 = write_sub_content(links)
+        log.info("[边缘桥接] 出口域名已动态更新，服务配置已自动刷新")
 
-    # 13. Argo 转发服务与 Cloudflared（全面接入保活与 /sub 直连共享）
+    # 13. 内部转发服务与边缘桥接（全面接入保活与直连共享）
     if not disable_argo:
-        threading.Thread(
-            target=run_argo_forward_server,
-            args=(argo_port, sub_path, index_html, sub_holder),
-            daemon=True
-        ).start()
+        if argo_port == inbound_port:
+            log.info("内部转发服务与主 HTTP 服务共享端口 %s", argo_port)
+        else:
+            threading.Thread(
+                target=run_argo_forward_server,
+                args=(argo_port, sub_path, index_html, sub_holder),
+                daemon=True
+            ).start()
         try:
             cf_bin = download_cloudflared()
             argo_host = start_argo_tunnel_service(
                 cf_bin, argo_port, argo_domain, argo_auth, argo_protocol, on_host_update=on_host_update
             )
-            host = argo_host or "your-domain.com"
+            with _sub_lock:
+                if argo_host and (not host or host == "your-domain.com"):
+                    host = argo_host
         except Exception as err:
-            log.error("Argo 隧道启动失败: %s", err)
+            log.error("边缘桥接启动失败: %s", err)
     else:
-        log.info("Argo 隧道已禁用，跳过 cloudflared")
+        log.info("边缘桥接已禁用，跳过桥接组件")
 
-    if not sub_holder.get("content"):
-        prefer_host = resolve_prefer_host(host)
-        log.info("[优选域名] 最终使用: %s", prefer_host)
-        links = build_node_links(host, prefer_host)
-        sub_b64 = write_sub_content(links)
+    with _sub_lock:
+        if not sub_holder.get("content"):
+            if not disable_argo:
+                prefer_host = resolve_prefer_host(host)
+                log.info("[边缘路由] 已选择入口: %s", prefer_host)
+            links = build_node_links(host, prefer_host)
+            sub_b64 = write_sub_content(links)
 
-    sub_display_url = (
-        f"http://{formatted_ip}:{inbound_port}{sub_path}"
-        if disable_argo and public_ip
-        else f"https://{host}{sub_path}"
-    )
+    is_placeholder_host = (not host) or (host == "your-domain.com")
+    if foreground_core:
+        sub_display_url = "单进程模式已关闭 HTTP 订阅端口，请直接使用上方 Base64 或节点链接"
+    elif disable_argo and public_ip:
+        sub_display_url = f"http://{formatted_ip}:{inbound_port}{sub_path}"
+    elif not is_placeholder_host:
+        sub_display_url = f"https://{host}{sub_path}"
+    elif public_ip:
+        sub_display_url = f"http://{formatted_ip}:{inbound_port}{sub_path}"
+    else:
+        sub_display_url = f"http://127.0.0.1:{inbound_port}{sub_path}"
 
     # 16. Telegram 推送（带防截断保护）
     if tg_bot_token and tg_chat_id:
@@ -1896,7 +2002,7 @@ def main():
         print(f"运行环境: {detect_os()}-{detect_arch()}")
         print("========================================")
 
-        if log_clear_minutes > 0:
+        if log_clear_minutes > 0 and not foreground_core:
             print(f"💡 初始启动日志将在 {log_clear_minutes} 分钟后自动清空，临时缓存文件将按策略释放...")
             # 独立后台调度清理，确保在单进程 os.execve 镜像替换后依然准时销毁文件
             schedule_sub_file_cleanup(log_clear_minutes * 60)
@@ -1971,6 +2077,10 @@ def main():
 
         # 4. 彻底显式关闭前置 HTTP 监听，防止套接字句柄泄漏继承给 sing-box 导致端口锁死
         try:
+            public_srv.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
             public_srv.close()
         except Exception:
             pass
@@ -1980,8 +2090,9 @@ def main():
         sys.stderr.flush()
 
         cloaked_tag = "python /app/worker.py"
-        args = [cloaked_tag, "run", "-c", str(CONFIG_FILE)]
+        args = [cloaked_tag, "run", "-c", "stdin"]
         resolved_sb_bin = str(Path(sb_bin).resolve())
+        config_bytes = config_json.encode("utf-8")
 
         if detect_os() != "windows":
             # 6. 确保二进制具有绝对执行权限
@@ -1990,15 +2101,53 @@ def main():
             except Exception:
                 pass
 
-            # 7. Linux / 翼手龙面板环境：通过系统级 os.execve 原地替换进程内存镜像并注入纯净环境变量
-            # 彻底释放 Python 解释器全部内存，PID 保持不变，面板监控不报退出，常驻仅 ~18MB！
+            # 7. 将配置写入纯内存描述符（优先 memfd_create，降级 os.pipe）并重定向至 stdin (fd 0)，
+            #    再通过 os.execve 原地替换进程镜像，实现零配置落盘 + 释放 Python 内存（常驻仅 ~18MB）
+            mem_stdin_ready = False
             try:
-                os.execve(resolved_sb_bin, args, sb_env)
-            except OSError as e:
-                log.warning("os.execve 原地接管失败 (%s)，回退至常规单进程等待", e)
+                if hasattr(os, "memfd_create"):
+                    mfd = os.memfd_create("cfg", 0)
+                    os.write(mfd, config_bytes)
+                    os.lseek(mfd, 0, os.SEEK_SET)
+                    if mfd != 0:
+                        os.dup2(mfd, 0)
+                        os.close(mfd)
+                    os.set_inheritable(0, True)
+                    mem_stdin_ready = True
+            except OSError:
+                mem_stdin_ready = False
 
-        # Windows 或 execve 异常回退场景
-        core_proc = subprocess.Popen([resolved_sb_bin] + args[1:], env=sb_env)
+            if not mem_stdin_ready and len(config_bytes) <= 48000:
+                try:
+                    r_fd, w_fd = os.pipe()
+                    os.write(w_fd, config_bytes)
+                    os.close(w_fd)
+                    if r_fd != 0:
+                        os.dup2(r_fd, 0)
+                        os.close(r_fd)
+                    os.set_inheritable(0, True)
+                    mem_stdin_ready = True
+                except OSError:
+                    mem_stdin_ready = False
+
+            if mem_stdin_ready:
+                try:
+                    os.execve(resolved_sb_bin, args, sb_env)
+                except OSError as e:
+                    log.warning("os.execve 原地接管失败 (%s)，回退至常规单进程等待", e)
+
+        # Windows 或 execve 异常回退场景（同样通过 stdin 管道注入配置，不落盘）
+        core_proc = subprocess.Popen([resolved_sb_bin] + args[1:], stdin=subprocess.PIPE, env=sb_env)
+        if core_proc.stdin is not None:
+            try:
+                core_proc.stdin.write(config_bytes)
+            except OSError:
+                pass
+            finally:
+                try:
+                    core_proc.stdin.close()
+                except OSError:
+                    pass
         register_process(core_proc)
         exit_code = core_proc.wait()
         unregister_process(core_proc)

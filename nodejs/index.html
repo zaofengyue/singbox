@@ -1084,34 +1084,3 @@ if(!window.matchMedia("(prefers-reduced-motion: reduce)").matches){
 
 </body>
 </html>
-```
-
-### 这版有什么不一样？
-
-<box gap={3}>
-  <row align="start" gap={3}>
-    <AsyncImage query="cinematic lighthouse warm lantern light dark ocean" aspectRatio="1:1" maxWidth="84px"/>
-    <box flex="1" gap={1}>
-      <title size="md">电影感首屏</title>
-      月亮、灯塔剪影、暖色灯光和深海背景，形成冷暖对比。
-    </box>
-  </row>
-  <divider color="subtle"/>
-  <row align="start" gap={3}>
-    <AsyncImage query="old lighthouse keeper journal handwritten logbook candlelight" aspectRatio="1:1" maxWidth="84px"/>
-    <box flex="1" gap={1}>
-      <title size="md">完整杂志内容</title>
-      有故事章节、航海日志、未寄出的信件和电影式文字。
-    </box>
-  </row>
-  <divider color="subtle"/>
-  <row align="start" gap={3}>
-    <AsyncImage query="moody dark ocean lighthouse stars night" aspectRatio="1:1" maxWidth="84px"/>
-    <box flex="1" gap={1}>
-      <title size="md">沉浸式细节</title>
-      星空闪烁、月亮浮动、海面纹理、灯塔光束和胶片颗粒。
-    </box>
-  </row>
-</box>
-
-**注意：** 页面中的灯塔和星空是 CSS 绘制的；正文里的灯塔摄影使用了外部图片链接。如果你希望完全离线打开，我也可以把摄影背景替换为纯 CSS 或内嵌 SVG 版本。

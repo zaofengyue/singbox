@@ -16,12 +16,14 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-const version = "turn2socks v1.1.0 (RFC 6062 TCP Relay)"
+const version = "turn2socks v1.2.0 (RFC 6062 TCP Relay)"
 
 const (
 	magicCookie uint32 = 0x2112A442
@@ -208,6 +210,9 @@ func buildXorPeerAddress(ip net.IP, port int, txID [12]byte) []byte {
 	}
 
 	ip16 := ip.To16()
+	if ip16 == nil {
+		return nil
+	}
 	b := make([]byte, 20)
 	b[0] = 0
 	b[1] = 2 // IPv6
@@ -246,13 +251,104 @@ func (a authInfo) attrs() [][]byte {
 
 // session 表示一条 TURN 控制连接及其上的 TCP Allocation。
 // RFC 6062 要求控制连接在整个数据中继期间保持存活；一个 Allocation 上可以发起多个 Connect，
-// 因此所有 SOCKS 连接共用同一个 session，由后台协程定期 Refresh。
+// 因此所有 SOCKS 连接共用同一个 session，由独立读协程按 TxID 分发响应、后台协程定期 Refresh。
 type session struct {
 	ctrl     net.Conn
+	mu       sync.Mutex // 保护 auth, lifetime, pending, readErr
+	writeMu  sync.Mutex // 串行化控制连接写入
 	auth     authInfo
 	lifetime time.Duration
+	pending  map[[12]byte]chan *stunMessage
+	dead     chan struct{}
+	readErr  error
 	stop     chan struct{}
 	once     sync.Once
+}
+
+func newSessionObj(ctrl net.Conn) *session {
+	s := &session{
+		ctrl:     ctrl,
+		lifetime: defaultLifetime,
+		pending:  make(map[[12]byte]chan *stunMessage),
+		dead:     make(chan struct{}),
+		stop:     make(chan struct{}),
+	}
+	go s.readLoop()
+	return s
+}
+
+func (s *session) readLoop() {
+	var loopErr error
+	for {
+		m, err := readStun(s.ctrl)
+		if err != nil {
+			loopErr = err
+			break
+		}
+		s.mu.Lock()
+		ch := s.pending[m.TxID]
+		s.mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- m:
+			default:
+			}
+		}
+	}
+	s.mu.Lock()
+	if s.readErr == nil {
+		s.readErr = loopErr
+	}
+	s.mu.Unlock()
+	close(s.dead)
+	s.close()
+}
+
+func (s *session) err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readErr != nil {
+		return s.readErr
+	}
+	return net.ErrClosed
+}
+
+func (s *session) getAuth() authInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.auth
+}
+
+func (s *session) setAuth(a authInfo) {
+	s.mu.Lock()
+	s.auth = a
+	s.mu.Unlock()
+}
+
+func (s *session) getLifetime() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lifetime
+}
+
+func (s *session) setLifetime(d time.Duration) {
+	s.mu.Lock()
+	s.lifetime = d
+	s.mu.Unlock()
+}
+
+func (s *session) register(tid [12]byte) chan *stunMessage {
+	ch := make(chan *stunMessage, 1)
+	s.mu.Lock()
+	s.pending[tid] = ch
+	s.mu.Unlock()
+	return ch
+}
+
+func (s *session) unregister(tid [12]byte) {
+	s.mu.Lock()
+	delete(s.pending, tid)
+	s.mu.Unlock()
 }
 
 func (s *session) close() {
@@ -268,25 +364,39 @@ type sessionError struct{ err error }
 func (e *sessionError) Error() string { return e.err.Error() }
 func (e *sessionError) Unwrap() error { return e.err }
 
+// connExistsError 表示 TURN 服务器返回 446 (Connection Already Exists)：
+// 共享 Allocation 上已存在到相同 peer-IP:port 的五元组连接，需为当前连接分配独立临时 Allocation。
+type connExistsError struct{ err error }
+
+func (e *connExistsError) Error() string { return e.err.Error() }
+func (e *connExistsError) Unwrap() error { return e.err }
+
 type TurnClient struct {
 	Server   string
 	Username string
 	Password string
 	Timeout  time.Duration
 
-	mu   sync.Mutex // 保护 sess，并串行化控制连接上的"请求-响应"
+	mu   sync.Mutex // 保护 sess 的创建与销毁
 	sess *session
 }
 
-// relayConn 是已完成 ConnectionBind 的数据连接。控制连接由 TurnClient 统一维护，这里只负责数据连接。
+// relayConn 是已完成 ConnectionBind 的数据连接。
+// 共享会话由 TurnClient 统一维护；遇 446 分配的临时会话通过 onClose 在数据连接关闭时回收。
 type relayConn struct {
 	net.Conn
-	once sync.Once
+	onClose func()
+	once    sync.Once
 }
 
 func (c *relayConn) Close() error {
 	var err error
-	c.once.Do(func() { err = c.Conn.Close() })
+	c.once.Do(func() {
+		err = c.Conn.Close()
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
 	return err
 }
 
@@ -336,25 +446,56 @@ func exchange(c net.Conn, req []byte, tid [12]byte, timeout time.Duration) (*stu
 	return nil, errors.New("no matching stun response")
 }
 
-// roundTrip 在会话控制连接上发送一个请求。遇到 438 (Stale Nonce) 时自动更新 nonce 并重试一次。
-// 调用者必须持有 tc.mu。连接级错误会以 *sessionError 返回。
-func (tc *TurnClient) roundTrip(s *session, msgType uint16, mk func(tid [12]byte) [][]byte) (*stunMessage, error) {
+// roundTrip 在会话控制连接上并发安全地发送一个请求并等待匹配 TxID 的响应。
+// 遇到 438 (Stale Nonce) 时自动更新 nonce 并重试一次。
+// 仅当控制连接本身写失败或已断开时返回 *sessionError；单次请求等待超时返回普通超时错误，不影响共享会话。
+func (tc *TurnClient) roundTrip(ctx context.Context, s *session, msgType uint16, mk func(tid [12]byte) [][]byte) (*stunMessage, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		tid := newTxID()
-		attrs := append(mk(tid), s.auth.attrs()...)
-		req := signStunMsg(buildStunMsg(msgType, tid, attrs...), s.auth.key)
-		resp, err := exchange(s.ctrl, req, tid, tc.Timeout)
-		if err != nil {
-			return nil, &sessionError{err}
+		auth := s.getAuth()
+		attrs := append(mk(tid), auth.attrs()...)
+		req := signStunMsg(buildStunMsg(msgType, tid, attrs...), auth.key)
+
+		ch := s.register(tid)
+
+		s.writeMu.Lock()
+		_ = s.ctrl.SetWriteDeadline(time.Now().Add(tc.Timeout))
+		_, werr := s.ctrl.Write(req)
+		_ = s.ctrl.SetWriteDeadline(time.Time{})
+		s.writeMu.Unlock()
+		if werr != nil {
+			s.unregister(tid)
+			s.close()
+			return nil, &sessionError{werr}
 		}
+
+		timer := time.NewTimer(tc.Timeout)
+		var resp *stunMessage
+		select {
+		case resp = <-ch:
+			timer.Stop()
+		case <-s.dead:
+			timer.Stop()
+			s.unregister(tid)
+			return nil, &sessionError{s.err()}
+		case <-timer.C:
+			s.unregister(tid)
+			return nil, fmt.Errorf("request timed out after %s", tc.Timeout)
+		case <-ctx.Done():
+			timer.Stop()
+			s.unregister(tid)
+			return nil, ctx.Err()
+		}
+		s.unregister(tid)
+
 		if isErrorResponse(resp.MsgType) {
-			if code, _ := stunErrorInfo(resp); code == 438 && s.auth.key != nil {
+			if code, _ := stunErrorInfo(resp); code == 438 && auth.key != nil {
 				if n, ok := resp.Attrs[atNonce]; ok {
-					realm := s.auth.realm
+					realm := auth.realm
 					if r, ok := resp.Attrs[atRealm]; ok {
 						realm = string(r)
 					}
-					s.auth = tc.makeAuth(realm, n)
+					s.setAuth(tc.makeAuth(realm, n))
 					continue
 				}
 			}
@@ -379,7 +520,7 @@ func (tc *TurnClient) newSession(ctx context.Context) (*session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connect to turn server failed: %w", err)
 	}
-	s := &session{ctrl: c, stop: make(chan struct{}), lifetime: defaultLifetime}
+	s := newSessionObj(c)
 	fail := func(err error) (*session, error) {
 		s.close()
 		return nil, err
@@ -388,15 +529,15 @@ func (tc *TurnClient) newSession(ctx context.Context) (*session, error) {
 	tp := buildAttr(atRequestedTransport, []byte{6, 0, 0, 0}) // TCP = 6
 	mk := func([12]byte) [][]byte { return [][]byte{tp} }
 
-	resp, err := tc.roundTrip(s, mtAllocateRequest, mk)
+	resp, err := tc.roundTrip(ctx, s, mtAllocateRequest, mk)
 	if err != nil {
 		return fail(fmt.Errorf("allocate request failed: %w", err))
 	}
 	if isErrorResponse(resp.MsgType) {
 		code, _ := stunErrorInfo(resp)
 		if code == 401 && tc.Username != "" {
-			s.auth = tc.makeAuth(string(resp.Attrs[atRealm]), resp.Attrs[atNonce])
-			resp, err = tc.roundTrip(s, mtAllocateRequest, mk)
+			s.setAuth(tc.makeAuth(string(resp.Attrs[atRealm]), resp.Attrs[atNonce]))
+			resp, err = tc.roundTrip(ctx, s, mtAllocateRequest, mk)
 			if err != nil {
 				return fail(fmt.Errorf("authenticated allocate request failed: %w", err))
 			}
@@ -405,34 +546,43 @@ func (tc *TurnClient) newSession(ctx context.Context) (*session, error) {
 	if resp.MsgType != mtAllocateSuccess {
 		return fail(fmt.Errorf("allocate failed: %s", describeResp(resp)))
 	}
-	s.lifetime = lifetimeFrom(resp, defaultLifetime)
+	s.setLifetime(lifetimeFrom(resp, defaultLifetime))
 	return s, nil
 }
 
-// ensureSessionLocked 返回可用会话，必要时新建并启动 Refresh 协程。调用者必须持有 tc.mu。
-func (tc *TurnClient) ensureSessionLocked(ctx context.Context) (*session, error) {
+// ensureSession 返回可用会话，必要时新建并启动 Refresh 协程。
+func (tc *TurnClient) ensureSession(ctx context.Context) (*session, error) {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
 	if tc.sess != nil {
-		return tc.sess, nil
+		select {
+		case <-tc.sess.dead:
+			tc.sess = nil
+		default:
+			return tc.sess, nil
+		}
 	}
 	s, err := tc.newSession(ctx)
 	if err != nil {
 		return nil, err
 	}
 	tc.sess = s
-	go tc.refreshLoop(s)
+	go tc.refreshLoop(s, true)
 	return s, nil
 }
 
-func (tc *TurnClient) dropLocked(s *session) {
+func (tc *TurnClient) drop(s *session) {
+	tc.mu.Lock()
 	if tc.sess == s {
 		tc.sess = nil
 	}
+	tc.mu.Unlock()
 	s.close()
 }
 
 // refreshLoop 按生命周期的一半定期发送 Refresh，防止 Allocation 到期后服务器回收中继连接。
-func (tc *TurnClient) refreshLoop(s *session) {
-	interval := s.lifetime / 2
+func (tc *TurnClient) refreshLoop(s *session, shared bool) {
+	interval := s.getLifetime() / 2
 	if interval < time.Second {
 		interval = time.Second
 	}
@@ -442,16 +592,21 @@ func (tc *TurnClient) refreshLoop(s *session) {
 		select {
 		case <-s.stop:
 			return
+		case <-s.dead:
+			return
 		case <-t.C:
 		}
-		tc.mu.Lock()
-		if tc.sess != s {
+		if shared {
+			tc.mu.Lock()
+			active := tc.sess == s
 			tc.mu.Unlock()
-			return
+			if !active {
+				return
+			}
 		}
 		want := make([]byte, 4)
 		binary.BigEndian.PutUint32(want, uint32(defaultLifetime/time.Second))
-		resp, err := tc.roundTrip(s, mtRefreshRequest, func([12]byte) [][]byte {
+		resp, err := tc.roundTrip(context.Background(), s, mtRefreshRequest, func([12]byte) [][]byte {
 			return [][]byte{buildAttr(atLifetime, want)}
 		})
 		if err != nil || resp.MsgType != mtRefreshSuccess {
@@ -460,74 +615,140 @@ func (tc *TurnClient) refreshLoop(s *session) {
 			} else {
 				log.Printf("[turn2socks] refresh rejected: %s", describeResp(resp))
 			}
-			tc.dropLocked(s)
-			tc.mu.Unlock()
+			if shared {
+				tc.drop(s)
+			} else {
+				s.close()
+			}
 			return
 		}
-		s.lifetime = lifetimeFrom(resp, s.lifetime)
-		tc.mu.Unlock()
+		newLife := lifetimeFrom(resp, s.getLifetime())
+		s.setLifetime(newLife)
+		newInterval := newLife / 2
+		if newInterval < time.Second {
+			newInterval = time.Second
+		}
+		if newInterval != interval {
+			interval = newInterval
+			t.Reset(interval)
+		}
 	}
 }
 
 // Close 关闭当前会话 (控制连接)，其下所有中继数据连接随之终止。
 func (tc *TurnClient) Close() {
 	tc.mu.Lock()
-	defer tc.mu.Unlock()
-	if tc.sess != nil {
-		tc.dropLocked(tc.sess)
+	s := tc.sess
+	tc.sess = nil
+	tc.mu.Unlock()
+	if s != nil {
+		s.close()
 	}
 }
 
-// respError 把非成功响应转成错误；437 (Allocation Mismatch) 表示服务器已丢弃该 Allocation，需要重建会话。
-func (tc *TurnClient) respError(s *session, op string, resp *stunMessage) error {
+// respError 把非成功响应转成错误：
+// - 437 (Allocation Mismatch)：服务器已丢弃该 Allocation，需重建共享会话；
+// - 446 (Connection Already Exists)：共享 Allocation 同目标五元组冲突，保留共享会话并由调用方改用独立临时 Allocation。
+func (tc *TurnClient) respError(s *session, op string, resp *stunMessage, shared bool) error {
 	err := fmt.Errorf("%s failed: %s", op, describeResp(resp))
-	if code, _ := stunErrorInfo(resp); code == 437 {
-		tc.dropLocked(s)
+	code, _ := stunErrorInfo(resp)
+	if code == 437 {
+		if shared {
+			tc.drop(s)
+		} else {
+			s.close()
+		}
 		return &sessionError{err}
+	}
+	if code == 446 {
+		return &connExistsError{err}
 	}
 	return err
 }
 
-// connect 在共享的 Allocation 上执行 CreatePermission + Connect，返回 CONNECTION-ID 与当前认证信息。
-func (tc *TurnClient) connect(ctx context.Context, ip net.IP, port int) ([]byte, authInfo, error) {
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-
-	s, err := tc.ensureSessionLocked(ctx)
-	if err != nil {
-		return nil, authInfo{}, err
-	}
+// connectOnSession 在指定 session 上执行 CreatePermission + Connect，返回 CONNECTION-ID 与当前认证信息。
+func (tc *TurnClient) connectOnSession(ctx context.Context, s *session, ip net.IP, port int, shared bool) ([]byte, authInfo, error) {
 	// 每个请求都用自己的事务 ID 重新编码 XOR-PEER-ADDRESS (IPv6 的异或掩码依赖事务 ID)
 	peerAttr := func(tid [12]byte) [][]byte {
 		return [][]byte{buildAttr(atXorPeerAddress, buildXorPeerAddress(ip, port, tid))}
 	}
 
-	resp, err := tc.roundTrip(s, mtCreatePermRequest, peerAttr)
+	resp, err := tc.roundTrip(ctx, s, mtCreatePermRequest, peerAttr)
 	if err != nil {
-		tc.dropLocked(s)
+		var se *sessionError
+		if errors.As(err, &se) {
+			if shared {
+				tc.drop(s)
+			} else {
+				s.close()
+			}
+		}
 		return nil, authInfo{}, err
 	}
 	if resp.MsgType != mtCreatePermSuccess {
-		return nil, authInfo{}, tc.respError(s, "create permission", resp)
+		return nil, authInfo{}, tc.respError(s, "create permission", resp, shared)
 	}
 
-	resp, err = tc.roundTrip(s, mtConnectRequest, peerAttr)
+	resp, err = tc.roundTrip(ctx, s, mtConnectRequest, peerAttr)
 	if err != nil {
-		tc.dropLocked(s)
+		var se *sessionError
+		if errors.As(err, &se) {
+			if shared {
+				tc.drop(s)
+			} else {
+				s.close()
+			}
+		}
 		return nil, authInfo{}, err
 	}
 	if resp.MsgType != mtConnectSuccess {
-		return nil, authInfo{}, tc.respError(s, "connect", resp)
+		return nil, authInfo{}, tc.respError(s, "connect", resp, shared)
 	}
 	cid, ok := resp.Attrs[atConnectionID]
 	if !ok || len(cid) != 4 {
 		return nil, authInfo{}, errors.New("missing or invalid connection-id attribute in connect response")
 	}
-	return append([]byte(nil), cid...), s.auth, nil
+	return append([]byte(nil), cid...), s.getAuth(), nil
+}
+
+// connect 在共享的 Allocation 上执行 CreatePermission + Connect，返回会话、CONNECTION-ID 与当前认证信息。
+func (tc *TurnClient) connect(ctx context.Context, ip net.IP, port int) (*session, []byte, authInfo, error) {
+	s, err := tc.ensureSession(ctx)
+	if err != nil {
+		return nil, nil, authInfo{}, err
+	}
+	cid, auth, err := tc.connectOnSession(ctx, s, ip, port, true)
+	if err != nil {
+		return nil, nil, authInfo{}, err
+	}
+	return s, cid, auth, nil
+}
+
+// dialEphemeral 为遇 446 冲突的单条连接创建独立临时 Allocation（拥有全新随机中继端口），并在连接关闭时回收。
+func (tc *TurnClient) dialEphemeral(ctx context.Context, ip net.IP, port int) (net.Conn, error) {
+	s, err := tc.newSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cid, auth, err := tc.connectOnSession(ctx, s, ip, port, false)
+	if err != nil {
+		s.close()
+		return nil, err
+	}
+	rc, err := tc.bind(ctx, s, cid, auth)
+	if err != nil {
+		s.close()
+		return nil, err
+	}
+	go tc.refreshLoop(s, false)
+	if r, ok := rc.(*relayConn); ok {
+		r.onClose = s.close
+	}
+	return rc, nil
 }
 
 // bind 新建一条 TCP 连接并发送 ConnectionBind，成功后该连接即成为到目标的透明数据通道。
-func (tc *TurnClient) bind(ctx context.Context, cid []byte, auth authInfo) (net.Conn, error) {
+func (tc *TurnClient) bind(ctx context.Context, s *session, cid []byte, auth authInfo) (net.Conn, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		conn, err := tc.dial(ctx)
@@ -549,7 +770,14 @@ func (tc *TurnClient) bind(ctx context.Context, cid []byte, auth authInfo) (net.
 		lastErr = fmt.Errorf("connection bind failed: %s", describeResp(resp))
 		if code, _ := stunErrorInfo(resp); code == 438 && auth.key != nil {
 			if n, ok := resp.Attrs[atNonce]; ok {
-				auth = tc.makeAuth(auth.realm, n)
+				realm := auth.realm
+				if r, ok := resp.Attrs[atRealm]; ok {
+					realm = string(r)
+				}
+				auth = tc.makeAuth(realm, n)
+				if s != nil {
+					s.setAuth(auth)
+				}
 				continue
 			}
 		}
@@ -559,20 +787,24 @@ func (tc *TurnClient) bind(ctx context.Context, cid []byte, auth authInfo) (net.
 }
 
 // DialRelay 通过 TURN 服务器建立到 targetIP:targetPort 的 TCP 中继连接 (RFC 6062)。
-// 多次调用共享同一个 Allocation；会话失效时会自动重建并重试一次。
+// 多次调用优先共享同一个 Allocation；会话失效时自动重建重试；遇 446 (同目标五元组冲突) 时自动分配独立临时 Allocation。
 func (tc *TurnClient) DialRelay(ctx context.Context, targetIP net.IP, targetPort int) (net.Conn, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		cid, auth, err := tc.connect(ctx, targetIP, targetPort)
+		s, cid, auth, err := tc.connect(ctx, targetIP, targetPort)
 		if err != nil {
 			lastErr = err
+			var ce *connExistsError
+			if errors.As(err, &ce) {
+				return tc.dialEphemeral(ctx, targetIP, targetPort)
+			}
 			var se *sessionError
 			if errors.As(err, &se) {
 				continue
 			}
 			return nil, err
 		}
-		return tc.bind(ctx, cid, auth)
+		return tc.bind(ctx, s, cid, auth)
 	}
 	return nil, lastErr
 }
@@ -704,9 +936,11 @@ func (s *SocksServer) handleConnection(clientConn net.Conn) {
 	}
 	_ = clientConn.SetDeadline(time.Time{})
 
-	// Bi-directional pipe with half-close support
+	// Bi-directional pipe with half-close support and idle timeout after peer half-close
+	const halfCloseIdle = 60 * time.Second
 	var wg sync.WaitGroup
 	wg.Add(2)
+	var rcIdle, clientIdle int32
 
 	closeWrite := func(c net.Conn) {
 		type closeWriter interface {
@@ -719,16 +953,47 @@ func (s *SocksServer) handleConnection(clientConn net.Conn) {
 		}
 	}
 
+	copyWithIdle := func(dst, src net.Conn, idleFlag *int32) error {
+		buf := make([]byte, 32*1024)
+		for {
+			if atomic.LoadInt32(idleFlag) != 0 {
+				_ = src.SetReadDeadline(time.Now().Add(halfCloseIdle))
+			}
+			n, rerr := src.Read(buf)
+			if n > 0 {
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					return werr
+				}
+			}
+			if rerr != nil {
+				if rerr == io.EOF {
+					return nil
+				}
+				return rerr
+			}
+		}
+	}
+
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(rc, clientConn)
+		if err := copyWithIdle(rc, clientConn, &clientIdle); err != nil {
+			_ = rc.Close()
+			return
+		}
 		closeWrite(rc)
+		atomic.StoreInt32(&rcIdle, 1)
+		_ = rc.SetReadDeadline(time.Now().Add(halfCloseIdle))
 	}()
 
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(clientConn, rc)
+		if err := copyWithIdle(clientConn, rc, &rcIdle); err != nil {
+			_ = clientConn.Close()
+			return
+		}
 		closeWrite(clientConn)
+		atomic.StoreInt32(&clientIdle, 1)
+		_ = clientConn.SetReadDeadline(time.Now().Add(halfCloseIdle))
 	}()
 
 	wg.Wait()
@@ -797,7 +1062,12 @@ func main() {
 
 	// Ensure port in turnServer
 	if _, _, err := net.SplitHostPort(*turnServer); err != nil {
-		*turnServer = net.JoinHostPort(*turnServer, "3478")
+		cleanHost := strings.TrimSuffix(strings.TrimPrefix(*turnServer, "["), "]")
+		*turnServer = net.JoinHostPort(cleanHost, "3478")
+	}
+
+	if *timeoutSec <= 0 {
+		*timeoutSec = 10
 	}
 
 	tc := &TurnClient{

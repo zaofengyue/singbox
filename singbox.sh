@@ -338,7 +338,7 @@ http_get() {
   if [ -z "$_url" ]; then _url="$1"; _ipopt=""; fi
 
   if command -v curl >/dev/null 2>&1; then
-    curl $_ipopt -sL --max-time 6 "$_url" 2>/dev/null || true
+    curl $_ipopt -fsSL --max-time 6 "$_url" 2>/dev/null || true
   else
     wget $_ipopt -qO- --timeout=6 "$_url" 2>/dev/null || true
   fi
@@ -416,6 +416,55 @@ format_komari_endpoint() {
       ;;
   esac
   printf '%s' "$ep"
+}
+
+download_singbox() {
+  detect_arch
+  if ! _ensure_bin_dir_safe "$BIN_DIR" || [ ! -w "$BIN_DIR" ]; then
+    BIN_DIR="$HOME_DIR/sb-bin"
+    SB_DIR="$BIN_DIR/singbox"
+    SB_BIN="$SB_DIR/sing-box"
+    CF_BIN="$BIN_DIR/cloudflared"
+    KM_BIN="$BIN_DIR/komari-agent"
+    TURN2SOCKS_BIN="$BIN_DIR/turn2socks"
+    mkdir -p "$BIN_DIR"
+    chmod 700 "$BIN_DIR" 2>/dev/null || true
+  fi
+  mkdir -p "$SB_DIR"
+  local SB_VER="${1:-$SB_STABLE_VER}" SB_FALLBACK_VER="$SB_STABLE_VER"
+  log "正在检查/获取 sing-box (${SB_VER})..."
+
+  _try_fetch_singbox() {
+    local _v="$1" _vnum="${1#v}"
+    local _tmp_tar="$BIN_DIR/.sing-box.tar.gz"
+    for _suffix in "-musl" ""; do
+      local _asset="sing-box-${_vnum}-linux-${SB_ARCH}${_suffix}.tar.gz"
+      log "下载 sing-box ${_v} (${SB_ARCH}${_suffix:+ 静态musl})..."
+      if dl "https://github.com/SagerNet/sing-box/releases/download/${_v}/${_asset}" "$_tmp_tar"; then
+        if tar -tzf "$_tmp_tar" >/dev/null 2>&1; then
+          rm -rf "$SB_DIR"; mkdir -p "$SB_DIR"
+          tar -xzf "$_tmp_tar" -C "$SB_DIR" --strip-components=1
+          chmod +x "$SB_BIN"
+          rm -f "$_tmp_tar"
+          if "$SB_BIN" version >/dev/null 2>&1; then return 0; fi
+          warn "sing-box ${_v}${_suffix} 下载完整但无法执行"
+        else
+          warn "sing-box ${_v}${_suffix} 压缩包已损坏"
+        fi
+      fi
+    done
+    return 1
+  }
+
+  if _try_fetch_singbox "$SB_VER"; then
+    log "sing-box 下载完成: $("$SB_BIN" version 2>/dev/null | head -1)"
+    return 0
+  fi
+  if [ "$SB_VER" != "$SB_FALLBACK_VER" ]; then
+    warn "${SB_VER} 不可用，回退到 ${SB_FALLBACK_VER}..."
+    _try_fetch_singbox "$SB_FALLBACK_VER" && { log "sing-box 下载完成（回退版本）"; return 0; }
+  fi
+  return 1
 }
 
 download_komari() {
@@ -697,9 +746,11 @@ EOF
 valid_ipv6() {
   local _v="$1"
   [ -z "$_v" ] && return 1
+  [ "${#_v}" -gt 45 ] && return 1
   case "$_v" in
-    *:*) return 0 ;;
-    *)   return 1 ;;
+    *[!0-9a-fA-F:]*) return 1 ;;
+    *:*:*) return 0 ;;
+    *)     return 1 ;;
   esac
 }
 
@@ -742,8 +793,20 @@ check_status() {
   fi
 }
 
+_ensure_user_dbus() {
+  local _uid
+  _uid="$(id -u 2>/dev/null || echo 0)"
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/${_uid}" ]; then
+    export XDG_RUNTIME_DIR="/run/user/${_uid}"
+  fi
+  if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "/run/user/${_uid}/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${_uid}/bus"
+  fi
+}
+
 do_stop() {
   echo -e "${YELLOW}正在停止服务...${RESET}"
+  _ensure_user_dbus
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user stop singbox 2>/dev/null || true
   fi
@@ -769,10 +832,11 @@ do_stop() {
 
 do_restart() {
   echo -e "${YELLOW}正在重启服务...${RESET}"
+  _ensure_user_dbus
   do_stop
   sleep 1
-  if command -v systemctl >/dev/null 2>&1 && systemctl --user is-enabled singbox >/dev/null 2>&1; then
-    systemctl --user restart singbox
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user is-enabled singbox >/dev/null 2>&1 && systemctl --user restart singbox 2>/dev/null; then
+    :
   else
     nohup bash "$APP_DIR/singbox.sh" run >> "$LOG_FILE" 2>&1 &
     echo $! > "$PID_FILE"
@@ -815,8 +879,14 @@ WRAP
     fi
   fi
 
-  for RC in "$HOME_DIR/.profile" "$HOME_DIR/.bashrc" "$HOME_DIR/.bash_profile" "$HOME_DIR/.zshrc"; do
+  for RC in "$HOME_DIR/.profile" "$HOME_DIR/.bashrc"; do
     [ -e "$RC" ] || : > "$RC" 2>/dev/null || true
+    if [ -f "$RC" ] && ! grep -q "# singbox PATH" "$RC" 2>/dev/null; then
+      printf '\n# singbox PATH\nexport PATH="%s:$PATH"\n' "$LOCAL_BIN" >> "$RC" 2>/dev/null || true
+    fi
+  done
+  # 仅在 .bash_profile / .zshrc 已存在时追加，避免凭空创建 .bash_profile 导致 Debian/Ubuntu SSH 跳过 .profile/.bashrc
+  for RC in "$HOME_DIR/.bash_profile" "$HOME_DIR/.zshrc"; do
     if [ -f "$RC" ] && ! grep -q "# singbox PATH" "$RC" 2>/dev/null; then
       printf '\n# singbox PATH\nexport PATH="%s:$PATH"\n' "$LOCAL_BIN" >> "$RC" 2>/dev/null || true
     fi
@@ -1031,7 +1101,7 @@ SVCEOF
     systemctl --user daemon-reload
     systemctl --user enable singbox
     systemctl --user restart singbox
-    loginctl enable-linger "$USER" 2>/dev/null || true
+    loginctl enable-linger "$(id -un 2>/dev/null || echo "$USER")" 2>/dev/null || true
     if command -v crontab >/dev/null 2>&1; then
       (crontab -l 2>/dev/null | grep -v "${APP_DIR}/singbox.sh" ; echo "0 3 * * * bash $APP_DIR/singbox.sh renew-cron >> $LOG_FILE 2>&1") | crontab - 2>/dev/null || true
     else
@@ -1042,13 +1112,17 @@ SVCEOF
   else
     do_restart
     # 针对容器/非 systemd 环境（如 SAP BAS / Docker / Codespaces），恢复终端入口唤醒保活守卫（带进程防重）
-    for RC in "$HOME_DIR/.bashrc" "$HOME_DIR/.profile" "$HOME_DIR/.bash_profile"; do
+    for RC in "$HOME_DIR/.bashrc" "$HOME_DIR/.profile"; do
       [ -e "$RC" ] || : > "$RC" 2>/dev/null || true
       if [ -f "$RC" ]; then
         sed -i '/singbox.*run/d' "$RC" 2>/dev/null || true
         echo "[ -f \"$APP_DIR/config.env\" ] && ! pgrep -x \"sing-box\" >/dev/null 2>&1 && nohup bash \"$APP_DIR/singbox.sh\" run >> \"$LOG_FILE\" 2>&1 &" >> "$RC"
       fi
     done
+    if [ -f "$HOME_DIR/.bash_profile" ]; then
+      sed -i '/singbox.*run/d' "$HOME_DIR/.bash_profile" 2>/dev/null || true
+      echo "[ -f \"$APP_DIR/config.env\" ] && ! pgrep -x \"sing-box\" >/dev/null 2>&1 && nohup bash \"$APP_DIR/singbox.sh\" run >> \"$LOG_FILE\" 2>&1 &" >> "$HOME_DIR/.bash_profile"
+    fi
 
     _cron_daemon_running() {
       pgrep -x "cron" >/dev/null 2>&1 || pgrep -x "crond" >/dev/null 2>&1
@@ -1764,6 +1838,11 @@ config_komari() {
 menu_update() {
   clear
   echo -e "${GREEN}======= 更新 sing-box =======${RESET}"
+  if [ ! -x "$SB_BIN" ] && [ -x "$HOME_DIR/sb-bin/singbox/sing-box" ]; then
+    BIN_DIR="$HOME_DIR/sb-bin"
+    SB_DIR="$BIN_DIR/singbox"
+    SB_BIN="$SB_DIR/sing-box"
+  fi
   local cur_raw
   cur_raw="$("$SB_BIN" version 2>/dev/null | head -1 | awk '{print $3}')"
   local cur_ver="未安装"
@@ -1971,10 +2050,11 @@ menu_outbound() {
   echo -e "${GRAY}--------------------------------${RESET}"
   echo -e "${WHITE}1. 设置 SOCKS5 出口${RESET}"
   echo -e "${WHITE}2. 设置 HTTP 出口${RESET}"
-  echo -e "${WHITE}3. 设置 TURN 出口${RESET}"
-  echo -e "${WHITE}4. 设置 WARP 出口${RESET}"
-  echo -e "${WHITE}5. 分流模式${RESET}"
-  echo -e "${WHITE}6. 恢复直连${RESET}"
+  echo -e "${WHITE}3. 设置 HTTPS 出口${RESET}"
+  echo -e "${WHITE}4. 设置 TURN 出口${RESET}"
+  echo -e "${WHITE}5. 设置 WARP 出口${RESET}"
+  echo -e "${WHITE}6. 分流模式${RESET}"
+  echo -e "${WHITE}7. 恢复直连${RESET}"
   echo -e "${WHITE}0. 返回${RESET}"
   echo -e "${GRAY}--------------------------------${RESET}"
   read -p "选项: " opt
@@ -1983,7 +2063,10 @@ menu_outbound() {
       local t="socks"
       [ "$opt" = "2" ] && t="http"
       read -p "服务器地址: " a
+      a="${a#http://}"; a="${a#https://}"; a="${a#socks5://}"; a="${a%%/*}"
       read -p "服务器端口: " p
+      case "$p" in ''|*[!0-9]*) p="" ;; esac
+      if [ -n "$p" ] && { [ "$p" -lt 1 ] 2>/dev/null || [ "$p" -gt 65535 ] 2>/dev/null; }; then p=""; fi
       read -p "用户名（留空无认证）: " u
       local pass=""
       [ -n "$u" ] && read -p "密码: " pass
@@ -2001,9 +2084,46 @@ ROUTE_MODE=${rmode}
 EOF
         chmod 600 "$OUTBOUND_FILE"
         do_restart
+      else
+        warn "服务器地址或端口无效，已取消"
       fi
       ;;
     3)
+      read -p "HTTPS 代理服务器地址（域名或 IP）: " a
+      a="${a#https://}"; a="${a#http://}"; a="${a%%/*}"
+      read -p "服务器端口 [默认 443]: " p
+      p="${p:-443}"
+      case "$p" in ''|*[!0-9]*) p=443 ;; esac
+      [ "$p" -lt 1 ] 2>/dev/null || [ "$p" -gt 65535 ] 2>/dev/null && p=443
+      read -p "用户名（留空无认证）: " u
+      local pass=""
+      [ -n "$u" ] && read -p "密码: " pass
+      read -p "TLS SNI 域名（留空默认同服务器地址）: " sni
+      read -p "是否跳过 TLS 证书校验（自签证书选 y）[y/N]: " insec_ans
+      local insec_bool="false"
+      case "$insec_ans" in y|Y|yes|YES) insec_bool="true" ;; esac
+      if [ -n "$a" ] && [ -n "$p" ]; then
+        local rmode
+        rmode="$(prompt_route_mode)"
+        stop_turn2socks 2>/dev/null || true
+        cat > "$OUTBOUND_FILE" << EOF
+TYPE=https
+ADDR=${a}
+PORT=${p}
+USER=${u}
+PASS=${pass}
+SNI=${sni}
+INSECURE=${insec_bool}
+ROUTE_MODE=${rmode}
+EOF
+        chmod 600 "$OUTBOUND_FILE"
+        echo -e "${GREEN}HTTPS 出口配置已保存，正在重启服务生效...${RESET}"
+        do_restart
+      else
+        warn "服务器地址无效，已取消"
+      fi
+      ;;
+    4)
       read -p "TURN 服务器地址: " a
       read -p "TURN 服务器端口 [默认 3478]: " p
       p="${p:-3478}"
@@ -2033,10 +2153,10 @@ EOF
         do_restart
       fi
       ;;
-    4)
+    5)
       setup_warp_outbound
       ;;
-    5)
+    6)
       if [ ! -f "$OUTBOUND_FILE" ]; then
         warn "当前未设置任何出口，无法切换分流模式"
       else
@@ -2053,7 +2173,7 @@ EOF
         do_restart
       fi
       ;;
-    6)
+    7)
       rm -f "$OUTBOUND_FILE"
       stop_turn2socks 2>/dev/null || true
       do_restart
@@ -2102,6 +2222,13 @@ ensure_acme() {
     return 0
   fi
   return 1
+}
+
+_valid_cert_domain() {
+  case "$1" in
+    ''|.|..|*/*|*..*|*[^a-zA-Z0-9._-]*) return 1 ;;
+    *) return 0 ;;
+  esac
 }
 
 menu_domain_cert() {
@@ -2203,8 +2330,8 @@ menu_domain_cert() {
       4)
         read -p "要删除的域名: " domain
         domain="$(echo "$domain" | tr -d '[:space:]')"
-        if [ -z "$domain" ]; then
-          warn "未输入域名，已取消删除"
+        if ! _valid_cert_domain "$domain"; then
+          warn "域名格式不合法或为空，已取消删除"
           press_any_key
           continue
         fi
@@ -2341,14 +2468,22 @@ do_cron_renew() {
     if [ "$_res" = "0" ]; then
       "$ACME_HOME/acme.sh" --home "$ACME_HOME" --install-cert -d "$dom" \
         --key-file "$DOMAIN_CERT_DIR/$dom/key.pem" \
-        --fullchain-file "$DOMAIN_CERT_DIR/$dom/cert.pem" >/dev/null 2>&1
+        --fullchain-file "$DOMAIN_CERT_DIR/$dom/cert.pem" \
+        --reloadcmd "pkill -f 'sing-box run' 2>/dev/null || true" >/dev/null 2>&1
       chmod 600 "$DOMAIN_CERT_DIR/$dom/key.pem" 2>/dev/null || true
       renewed=1
     elif [ "$_res" != "2" ]; then
       echo "[$(date '+%Y-%m-%d %H:%M:%S')] 域名 ${dom} 证书续期失败 (错误码 ${_res})，请手动检查（80端口是否被占用）" >> "$LOG_FILE"
     fi
   done
-  [ "$renewed" = "1" ] && do_restart
+  if [ "$renewed" = "1" ]; then
+    # 若看门狗或 systemd 正在守护，仅重启 sing-box 进程加载新证书，避免打断 cloudflared 导致临时隧道换域名
+    if pgrep -f "singbox\.sh run([[:space:]]|$)" >/dev/null 2>&1; then
+      pkill -x "sing-box" 2>/dev/null || true
+    else
+      do_restart
+    fi
+  fi
 }
 
 # ==============================================================================
@@ -2529,6 +2664,7 @@ do_run() {
     SB_BIN="$SB_DIR/sing-box"
     CF_BIN="$BIN_DIR/cloudflared"
     KM_BIN="$BIN_DIR/komari-agent"
+    TURN2SOCKS_BIN="$BIN_DIR/turn2socks"
     mkdir -p "$BIN_DIR"
     chmod 700 "$BIN_DIR" 2>/dev/null || true
   fi
@@ -2572,44 +2708,6 @@ do_run() {
     i386|i686)     SB_ARCH="386";    CF_ARCH="linux-386";   KM_ARCH="linux-386"   ;;
     *)             SB_ARCH="amd64";  CF_ARCH="linux-amd64"; KM_ARCH="linux-amd64" ;;
   esac
-
-  download_singbox() {
-    mkdir -p "$SB_DIR"
-    local SB_VER="${1:-$SB_STABLE_VER}" SB_FALLBACK_VER="$SB_STABLE_VER"
-    log "正在检查/获取 sing-box (${SB_VER})..."
-
-    _try_fetch_singbox() {
-      local _v="$1" _vnum="${1#v}"
-      local _tmp_tar="$BIN_DIR/.sing-box.tar.gz"
-      for _suffix in "-musl" ""; do
-        local _asset="sing-box-${_vnum}-linux-${SB_ARCH}${_suffix}.tar.gz"
-        log "下载 sing-box ${_v} (${SB_ARCH}${_suffix:+ 静态musl})..."
-        if dl "https://github.com/SagerNet/sing-box/releases/download/${_v}/${_asset}" "$_tmp_tar"; then
-          if tar -tzf "$_tmp_tar" >/dev/null 2>&1; then
-            rm -rf "$SB_DIR"; mkdir -p "$SB_DIR"
-            tar -xzf "$_tmp_tar" -C "$SB_DIR" --strip-components=1
-            chmod +x "$SB_BIN"
-            rm -f "$_tmp_tar"
-            if "$SB_BIN" version >/dev/null 2>&1; then return 0; fi
-            warn "sing-box ${_v}${_suffix} 下载完整但无法执行"
-          else
-            warn "sing-box ${_v}${_suffix} 压缩包已损坏"
-          fi
-        fi
-      done
-      return 1
-    }
-
-    if _try_fetch_singbox "$SB_VER"; then
-      log "sing-box 下载完成: $("$SB_BIN" version 2>/dev/null | head -1)"
-      return 0
-    fi
-    if [ "$SB_VER" != "$SB_FALLBACK_VER" ]; then
-      warn "${SB_VER} 不可用，回退到 ${SB_FALLBACK_VER}..."
-      _try_fetch_singbox "$SB_FALLBACK_VER" && { log "sing-box 下载完成（回退版本）"; return 0; }
-    fi
-    return 1
-  }
 
   download_cloudflared() {
     log "正在下载 cloudflared..."
@@ -2827,12 +2925,14 @@ CERTEOF
   CUSTOM_OUT_TYPE=""
   if [ -f "$OUTBOUND_FILE" ]; then
     CUSTOM_OUT_TYPE="$(grep '^TYPE=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
-    local o_addr o_port o_user o_pass o_lport
+    local o_addr o_port o_user o_pass o_lport o_sni o_insecure
     o_addr="$(grep '^ADDR=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
     o_port="$(grep '^PORT=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
     o_user="$(grep '^USER=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
     o_pass="$(grep '^PASS=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
     o_lport="$(grep '^LOCAL_PORT=' "$OUTBOUND_FILE" | cut -d'=' -f2-)"
+    o_sni="$(grep '^SNI=' "$OUTBOUND_FILE" 2>/dev/null | cut -d'=' -f2-)"
+    o_insecure="$(grep '^INSECURE=' "$OUTBOUND_FILE" 2>/dev/null | cut -d'=' -f2-)"
     [ -z "$o_lport" ] && o_lport=10808
     if [ "$CUSTOM_OUT_TYPE" = "turn" ]; then
       EXTRA_OUTBOUND_JSON=",
@@ -2899,6 +2999,35 @@ CERTEOF
       ]
     }
   ]'
+    elif [ "$CUSTOM_OUT_TYPE" = "https" ] && [ -n "$o_addr" ] && [ -n "$o_port" ]; then
+      o_addr="$(json_escape "$o_addr")"
+      o_user="$(json_escape "$o_user")"
+      o_pass="$(json_escape "$o_pass")"
+      o_sni="$(json_escape "$o_sni")"
+      local _tls_fields="\"enabled\": true"
+      [ -n "$o_sni" ] && _tls_fields="${_tls_fields}, \"server_name\": \"${o_sni}\""
+      [ "$o_insecure" = "true" ] && _tls_fields="${_tls_fields}, \"insecure\": true"
+      if [ -n "$o_user" ]; then
+        EXTRA_OUTBOUND_JSON=",
+    {
+      \"type\": \"http\",
+      \"tag\": \"custom-out\",
+      \"server\": \"${o_addr}\",
+      \"server_port\": ${o_port},
+      \"username\": \"${o_user}\",
+      \"password\": \"${o_pass}\",
+      \"tls\": { ${_tls_fields} }
+    }"
+      else
+        EXTRA_OUTBOUND_JSON=",
+    {
+      \"type\": \"http\",
+      \"tag\": \"custom-out\",
+      \"server\": \"${o_addr}\",
+      \"server_port\": ${o_port},
+      \"tls\": { ${_tls_fields} }
+    }"
+      fi
     elif [ -n "$o_addr" ] && [ -n "$o_port" ]; then
       CUSTOM_OUT_TYPE="$(json_escape "$CUSTOM_OUT_TYPE")"
       o_addr="$(json_escape "$o_addr")"
@@ -3107,43 +3236,64 @@ CERTEOF
 
   [ -z "$_inbounds" ] && die "所有协议均校验失败，无法启动"
 
+  # 根据 IP_VERSION (4 / 6 / auto) 生成 sing-box v1.14+ 标准 DNS 与默认解析策略
+  local DNS_JSON="" _RESOLVER_JSON="" _dns_strat=""
+  case "$IP_VERSION" in
+    4) _dns_strat="prefer_ipv4" ;;
+    6) _dns_strat="prefer_ipv6" ;;
+    *) _dns_strat="" ;;
+  esac
+  if [ -n "$_dns_strat" ]; then
+    DNS_JSON=",
+  \"dns\": {
+    \"servers\": [{ \"type\": \"local\", \"tag\": \"dns-local\" }],
+    \"strategy\": \"${_dns_strat}\"
+  }"
+    _RESOLVER_JSON="\"default_domain_resolver\": { \"server\": \"dns-local\", \"strategy\": \"${_dns_strat}\" }"
+  fi
+
   local ROUTE_JSON=""
   if [ -n "$EXTRA_OUTBOUND_JSON" ] || [ -n "$ENDPOINTS_JSON" ]; then
     local _rmode="global"
     [ -f "$OUTBOUND_FILE" ] && _rmode="$(grep '^ROUTE_MODE=' "$OUTBOUND_FILE" 2>/dev/null | cut -d'=' -f2-)"
     if [ "$_rmode" = "split" ]; then
-      ROUTE_JSON=',
-  "route": {
-    "rules": [
+      ROUTE_JSON=",
+  \"route\": {${_RESOLVER_JSON:+
+    ${_RESOLVER_JSON},}
+    \"rules\": [
+      { \"action\": \"sniff\" },
       {
-        "domain_suffix": [
-          "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
-          "anthropic.com", "claude.ai",
-          "gemini.google.com", "generativelanguage.googleapis.com",
-          "netflix.com", "netflix.net", "nflximg.net", "nflxvideo.net", "nflxext.com", "nflxso.net",
-          "disneyplus.com", "disney-plus.net", "dssott.com", "bamgrid.com",
-          "spotify.com", "scdn.co",
-          "tiktok.com", "byteoversea.com", "ibytedtos.com"
+        \"domain_suffix\": [
+          \"openai.com\", \"chatgpt.com\", \"oaistatic.com\", \"oaiusercontent.com\",
+          \"anthropic.com\", \"claude.ai\",
+          \"gemini.google.com\", \"generativelanguage.googleapis.com\",
+          \"netflix.com\", \"netflix.net\", \"nflximg.net\", \"nflxvideo.net\", \"nflxext.com\", \"nflxso.net\",
+          \"disneyplus.com\", \"disney-plus.net\", \"dssott.com\", \"bamgrid.com\",
+          \"spotify.com\", \"scdn.co\",
+          \"tiktok.com\", \"byteoversea.com\", \"ibytedtos.com\"
         ],
-        "outbound": "custom-out"
+        \"outbound\": \"custom-out\"
       },
       {
-        "domain_keyword": [
-          "openai", "chatgpt", "anthropic", "claude"
+        \"domain_keyword\": [
+          \"openai\", \"chatgpt\", \"anthropic\", \"claude\"
         ],
-        "outbound": "custom-out"
+        \"outbound\": \"custom-out\"
       }
     ],
-    "final": "direct"
-  }'
+    \"final\": \"direct\"
+  }"
     else
-      ROUTE_JSON=',
-  "route": { "final": "custom-out" }'
+      ROUTE_JSON=",
+  \"route\": {${_RESOLVER_JSON:+ ${_RESOLVER_JSON},} \"final\": \"custom-out\" }"
     fi
+  elif [ -n "$_RESOLVER_JSON" ]; then
+    ROUTE_JSON=",
+  \"route\": { ${_RESOLVER_JSON}, \"final\": \"direct\" }"
   fi
 
-  printf '{\n  "log": { "level": "warn", "timestamp": false },\n  "inbounds": [\n    %s\n  ],\n  "outbounds": [{ "type": "direct", "tag": "direct"}%s]%s%s\n}\n' \
-    "$_inbounds" "$EXTRA_OUTBOUND_JSON" "$ENDPOINTS_JSON" "$ROUTE_JSON" > "$CONFIG_FILE"
+  printf '{\n  "log": { "level": "warn", "timestamp": false }%s,\n  "inbounds": [\n    %s\n  ],\n  "outbounds": [{ "type": "direct", "tag": "direct"}%s]%s%s\n}\n' \
+    "$DNS_JSON" "$_inbounds" "$EXTRA_OUTBOUND_JSON" "$ENDPOINTS_JSON" "$ROUTE_JSON" > "$CONFIG_FILE"
   chmod 600 "$CONFIG_FILE"
 
   if ! "$SB_BIN" check -c "$CONFIG_FILE" >/dev/null 2>&1; then
@@ -3154,8 +3304,10 @@ CERTEOF
       EXTRA_OUTBOUND_JSON=""
       ENDPOINTS_JSON=""
       ROUTE_JSON=""
-      printf '{\n  "log": { "level": "warn", "timestamp": false },\n  "inbounds": [\n    %s\n  ],\n  "outbounds": [{ "type": "direct", "tag": "direct"}]\n}\n' \
-        "$_inbounds" > "$CONFIG_FILE"
+      [ -n "$_RESOLVER_JSON" ] && ROUTE_JSON=",
+  \"route\": { ${_RESOLVER_JSON}, \"final\": \"direct\" }"
+      printf '{\n  "log": { "level": "warn", "timestamp": false }%s,\n  "inbounds": [\n    %s\n  ],\n  "outbounds": [{ "type": "direct", "tag": "direct"}]%s\n}\n' \
+        "$DNS_JSON" "$_inbounds" "$ROUTE_JSON" > "$CONFIG_FILE"
       chmod 600 "$CONFIG_FILE"
     fi
   fi
@@ -3225,7 +3377,7 @@ CERTEOF
       CF_PID=$!
       local i=0 _new_host=""
       while [ $i -lt 30 ]; do
-        _new_host="$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$CF_LOG" 2>/dev/null | head -1 | sed 's|https://||')"
+        _new_host="$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$CF_LOG" 2>/dev/null | grep -v '^https://api\.trycloudflare\.com$' | head -1 | sed 's|https://||')"
         [ -n "$_new_host" ] && break
         sleep 1
         i=$((i+1))

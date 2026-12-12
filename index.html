@@ -404,11 +404,11 @@
   }
 
   function formatVal(v, forceQuote){
-    if(forceQuote || /[\s"'\\`$|&;()<>]/.test(v)) return `"${v}"`;
+    if(forceQuote || /[\s"'\\`$|&;()<>]/.test(v)) return `'${String(v).replace(/'/g, `'\\''`)}'`;
     return v;
   }
   function formatValHtml(v, forceQuote){
-    if(forceQuote || /[\s"'\\`$|&;()<>]/.test(v)) return `"${escapeHtml(v)}"`;
+    if(forceQuote || /[\s"'\\`$|&;()<>]/.test(v)) return `'${escapeHtml(String(v).replace(/'/g, `'\\''`))}'`;
     return escapeHtml(v);
   }
 
@@ -534,7 +534,7 @@
 
   document.getElementById('reset-btn').addEventListener('click', () => {
     Object.keys(state).forEach(k => { state[k] = k==='cmdType'?'curl': k==='disableArgo'?false:''; });
-    ['field-uuid','field-port','field-name','field-sub','field-argo-port','field-argo-domain','field-argo-auth','field-cf-prefer','field-reality-domain']
+    ['field-uuid','field-port','field-name','field-sub','field-argo-port','field-argo-domain','field-argo-auth','field-cf-prefer','field-reality-domain','field-komari-domain','field-komari-token']
       .forEach(id => { document.getElementById(id).value = ''; });
     document.getElementById('toggle-disable-argo').checked = false;
     protoKeys.forEach(k => { document.getElementById('input-'+k).value = ''; updateProtoCard(k); });

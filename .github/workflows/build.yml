@@ -30,7 +30,7 @@ jobs:
           javascript-obfuscator nodejs/index.js \
             --output index.obf.js \
             --compact true \
-            --self-defending true \
+            --self-defending false \
             --identifier-names-generator hexadecimal \
             --string-array true \
             --string-array-encoding 'base64' \
@@ -48,6 +48,9 @@ jobs:
           cp nodejs/package.json release/package.json
           cp nodejs/index.html   release/index.html
           cd release && zip -r ../sbx.zip .
+          cd ..
+          # Docker 镜像构建前同步使用混淆版 index.js，提升镜像层隐匿性
+          cp index.obf.js nodejs/index.js
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -69,10 +72,26 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Login to Docker Hub
+        if: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Prepare Docker image tags
+        id: docker_tags
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/${{ github.repository_owner }}/sbx:latest"
+            if [ -n "$DH_USER" ] && [ -n "$DH_TOKEN" ]; then
+              echo "docker.io/${DH_USER}/sbx:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -86,9 +105,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/sbx:latest
-            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/sbx:latest
+          tags: ${{ steps.docker_tags.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
